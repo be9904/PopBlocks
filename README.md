@@ -1,0 +1,74 @@
+# Block board: Wi-Fi + Unity
+
+The ESP32 block board sends which block sits on which cell over Wi-Fi, and Unity places objects at the matching positions in a virtual space. This repository has everything for that link.
+Message format and coordinates: **docs/PROTOCOL.md**. Korean copies: `docs/README.ko.md`, `docs/PROTOCOL.ko.md`.
+
+## Repository layout
+
+```
+block-board/
+├─ unity/Assets/Scripts/BlockBoard/   Unity scripts (copy into your Unity project's Assets/ if it lives elsewhere)
+├─ python/tools/                      fake_board.py, udp_monitor.py, bridge.py
+├─ python/requirements.txt            pyserial (only for bridge.py)
+├─ esp32/                             firmware (Junghoon)
+└─ docs/                              README and PROTOCOL (English + Korean)
+```
+
+## Who does what
+
+| Part | Owner | Files |
+|---|---|---|
+| Board hardware, firmware, Wi-Fi setup | Junghoon | `esp32/` (comments in Korean), `python/tools/bridge.py` |
+| Unity virtual space, coordinates, placement | Unity teammate | `unity/Assets/Scripts/BlockBoard/`, `docs/PROTOCOL.md`, `python/tools/fake_board.py` |
+
+## Files
+
+| File | Runs on | What it does |
+|---|---|---|
+| `unity/Assets/Scripts/BlockBoard/BlockBoardReceiver.cs` | Unity | UDP receive, subscribe, lost-packet recovery, cell state. Events `BlockPlaced`, `BlockRemoved`, `UnknownBlock` |
+| `unity/Assets/Scripts/BlockBoard/BlockBoardSpawner.cs` | Unity | Example: cell ↔ world position (`CellToWorld`, `TryWorldToCell`), spawns a prefab per block id |
+| `unity/Assets/Scripts/BlockBoard/BlockBoardArea.cs` | Unity | Skeleton: life-size board area on the floor (outline, grid, labels, standing zone), placed in front of the user at start; links the spawner |
+| `python/tools/fake_board.py` | PC | Fake board that sends the same messages, for working without the hardware |
+| `python/tools/udp_monitor.py` | PC | Prints the board's messages without Unity (network check) |
+| `python/tools/bridge.py` | PC | Fallback without Wi-Fi: USB cable → Unity |
+| `esp32/block_scanner_wifi/block_scanner_wifi.ino` | ESP32 | Block detection + Wi-Fi (UDP) sender |
+| `esp32/block_scanner_v3/block_scanner_v3.ino` | ESP32 | Earlier version without Wi-Fi (tested on the real board) |
+| `docs/PROTOCOL.md` | doc | Messages, coordinates, receiver rules |
+
+## Life-size area (MR)
+
+Add `BlockBoardArea` and `BlockBoardSpawner` to one object (`BoardArea`), and `BlockBoardReceiver` to another. Set the XR Origin's Tracking Origin Mode to Floor. On Play the board area appears on the floor 1 m in front of the headset, at `cellWorldSize` meters per cell (default 0.6 m). Details, drawings and the scene hierarchy: the "Unity scene skeleton (life-size)" page of the shared guide.
+
+## Unity: start without the board
+
+1. The two scripts are in `unity/Assets/Scripts/BlockBoard/`. If your Unity project is not the `unity/` folder of this repository, copy that `BlockBoard` folder into your project's `Assets/`.
+2. Create an empty GameObject and add both components.
+3. Optional: create an empty child at the board's front-left corner and assign it to the spawner's `Board Origin`. Set `Cell Size`.
+4. Press Play, then in a terminal run `python python/tools/fake_board.py --demo` (Python 3, no extra packages).
+5. The Console shows `[BlockBoard] Board connected`, and colored cubes appear and disappear on the cells.
+6. Add prefabs per block id (for example `R10k`) in the spawner's `Prefabs` list, or write your own placement script using the events (docs/PROTOCOL.md section 7).
+
+If nothing arrives: set the receiver's `Esp Address` to `127.0.0.1`, and allow the Unity Editor (and Python) when Windows Firewall asks.
+
+## With the real board
+
+1. Junghoon sets up the ESP32 on a 2.4 GHz network (laptop or phone hotspot, a lab router, or the ESP32's own Wi-Fi "BlockBoard"). The ESP32 does not support 5 GHz. Campus Wi-Fi with a login page or account login is not recommended.
+2. Connect the PC running Unity to the same network.
+3. Optional check without Unity: `python python/tools/udp_monitor.py` (close it before pressing Play).
+4. Press Play in Unity. If discovery by broadcast fails, enter the ESP32's IP address (shown on its serial monitor) in the receiver's `Esp Address`.
+5. Without Wi-Fi: firmware `SERIAL_HUMAN 0`, USB cable, `pip install pyserial`, `python python/tools/bridge.py --port COM5`. Unity stays the same.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Console: "Cannot open UDP port 5005" | `udp_monitor.py` or another Unity instance is using the port |
+| Nothing arrives | same network? Windows Firewall allows Unity Editor / Python? On a network Windows marks as "Public", allow public too, or switch it to "Private" |
+| Works with `udp_monitor.py --esp <ip>` but not without | the network blocks broadcast; put the IP in `Esp Address` |
+| Blocks show up as `?` | a block whose voltage is not in the firmware table yet; Junghoon adds it |
+
+## Tested and not tested
+
+- Tested on a PC: firmware logic (Wi-Fi part simulated with real UDP sockets) → `udp_monitor.py`, firmware → Unity receiver, `fake_board.py` → Unity receiver. Lost, duplicated and late packets and an ESP32 restart were tested against the receiver, and `TryWorldToCell` was checked.
+- **Not tested yet:** the Wi-Fi firmware on the real ESP32, the scripts inside the Unity Editor (compiled only against stub Unity classes, C# 7.2), and the campus network.
+- The real cell size of the printed board has not been measured yet.

@@ -1,0 +1,1 @@
+pyserial>=3.5   # only for tools/bridge.py (USB cable fallback). fake_board.py and udp_monitor.py need no packages.
