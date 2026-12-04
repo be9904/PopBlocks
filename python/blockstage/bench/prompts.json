@@ -1,0 +1,16 @@
+{
+  "styles": {
+    "tea":  "minimal Korean tea house pop-up style, warm oak wood, cream linen, sage green accents",
+    "neon": "cyberpunk sneaker drop pop-up style, matte black metal and concrete, glowing magenta and cyan neon light strips"
+  },
+  "objects": {
+    "counter": "a retail checkout counter with a slatted front panel and a flat countertop",
+    "shelf":   "a tall open display shelving unit with four shelves holding rows of small products",
+    "photo":   "a photo zone backdrop wall with a large glowing circular light ring, standing on a low platform",
+    "bench":   "a long low bench seat with two cushions"
+  },
+  "scene": {
+    "tea":  "한국 전통 차(茶) 브랜드 팝업 스토어. 따뜻한 오크 원목, 크림색 패브릭, 세이지 그린 포인트, 은은한 간접 조명. 차분하고 미니멀한 분위기.",
+    "neon": "네온 사이버펑크 스니커즈 한정판 드롭 팝업 스토어. 블랙 무광 금속과 콘크리트, 마젠타·시안 네온 라인 조명, 아크릴/유리 진열, 스트리트 감성."
+  }
+}

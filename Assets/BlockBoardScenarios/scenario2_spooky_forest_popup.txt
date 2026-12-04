@@ -1,0 +1,66 @@
+# Block board scenario: Spooky moonlit forest
+# Replay: BlockBoardReplay.cs in Unity (no network), or python python/tools/replay_board.py <this file>
+{"type":"scenario","name":"Spooky moonlit forest","file":"scenario2_spooky_forest_popup","prompt":"spooky moonlit forest popup","rows":6,"cols":4,"format":"JSON Lines; lines starting with # are comments; ms = time since start","ids":"example meanings: R1k=house, R2k2=tree, R3k3=lamp, R4k7=bookshelf, R10k=character, R22k=path, R47k=water, R100k=rock"}
+{"type":"hello","proto":1,"board":"board1","rows":6,"cols":4,"seq":0,"ms":300}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["","","","","","","","","","","","","","","","","","","","","","","",""],"seq":1,"ms":400}
+# ---- phase 1: 10 blocks are placed one by one
+#  1. R22k (path) on R1C1
+{"type":"place","row":0,"col":0,"cell":"R1C1","id":"R22k","mv":874,"seq":2,"ms":1500}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","","","","","","","","","","","","","","","","","","","",""],"seq":3,"ms":1520}
+#  2. R22k (path) on R2C1
+{"type":"place","row":1,"col":0,"cell":"R2C1","id":"R22k","mv":864,"seq":4,"ms":3000}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","","","","","","","","","","","","","","","","","",""],"seq":5,"ms":3020}
+#  3. R22k (path) on R3C2
+{"type":"place","row":2,"col":1,"cell":"R3C2","id":"R22k","mv":859,"seq":6,"ms":4500}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","","","","R22k","","","","","","","","","","","","","",""],"seq":7,"ms":4520}
+#  4. R2k2 (tree) on R2C3
+{"type":"place","row":1,"col":2,"cell":"R2C3","id":"R2k2","mv":2243,"seq":8,"ms":6000}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","","","","","","","","","","","","",""],"seq":9,"ms":6020}
+#  5. R2k2 (tree) on R3C4
+{"type":"place","row":2,"col":3,"cell":"R3C4","id":"R2k2","mv":2254,"seq":10,"ms":7500}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","","","","","","","","","","","",""],"seq":11,"ms":7520}
+#  6. R2k2 (tree) on R4C1
+{"type":"place","row":3,"col":0,"cell":"R4C1","id":"R2k2","mv":2254,"seq":12,"ms":9000}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","","","","","","","","","",""],"seq":13,"ms":9020}
+#  7. R1k (house) on R5C3
+{"type":"place","row":4,"col":2,"cell":"R5C3","id":"R1k","mv":2485,"seq":14,"ms":10500}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","","","","","R1k","","","","",""],"seq":15,"ms":10520}
+#  8. R100k (rock) on R6C2
+{"type":"place","row":5,"col":1,"cell":"R6C2","id":"R100k","mv":251,"seq":16,"ms":12000}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","","","","","R1k","","","R100k","",""],"seq":17,"ms":12020}
+#  9. R47k (water) on R4C3
+{"type":"place","row":3,"col":2,"cell":"R4C3","id":"R47k","mv":482,"seq":18,"ms":13500}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","R47k","","","","R1k","","","R100k","",""],"seq":19,"ms":13520}
+# 10. R10k (character) on R1C3
+{"type":"place","row":0,"col":2,"cell":"R1C3","id":"R10k","mv":1389,"seq":20,"ms":15000}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","R10k","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","R47k","","","","R1k","","","R100k","",""],"seq":21,"ms":15020}
+# ---- phase 2: prompt arrives (not sent by the board; from the UI / AI side)
+{"type":"prompt","text":"spooky moonlit forest popup","source":"user","seq":22,"ms":18000}
+# ---- phase 3: the user rearranges blocks
+# a block that is not in the table yet (id ?)
+{"type":"unknown","row":1,"col":1,"cell":"R2C2","mv":1700,"seq":23,"ms":21000}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","R10k","","R22k","?","R2k2","","","R22k","","R2k2","R2k2","","R47k","","","","R1k","","","R100k","",""],"seq":24,"ms":21020}
+# unknown block lifted again
+{"type":"remove","row":1,"col":1,"cell":"R2C2","id":"?","seq":25,"ms":23020}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","R10k","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","R47k","","","","R1k","","","R100k","",""],"seq":26,"ms":23040}
+# extra tree
+{"type":"place","row":4,"col":0,"cell":"R5C1","id":"R2k2","mv":2254,"seq":27,"ms":25040}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","R10k","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","R47k","","R2k2","","R1k","","","R100k","",""],"seq":28,"ms":25060}
+# extra tree
+{"type":"place","row":5,"col":3,"cell":"R6C4","id":"R2k2","mv":2242,"seq":29,"ms":27060}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","R10k","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","R47k","","R2k2","","R1k","","","R100k","","R2k2"],"seq":30,"ms":27080}
+# character walks into the forest
+{"type":"remove","row":0,"col":2,"cell":"R1C3","id":"R10k","seq":31,"ms":29080}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","","R47k","","R2k2","","R1k","","","R100k","","R2k2"],"seq":32,"ms":29100}
+{"type":"place","row":3,"col":1,"cell":"R4C2","id":"R10k","mv":1398,"seq":33,"ms":30300}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","R10k","R47k","","R2k2","","R1k","","","R100k","","R2k2"],"seq":34,"ms":30320}
+# lantern next to the cabin
+{"type":"place","row":4,"col":1,"cell":"R5C2","id":"R3k3","mv":2104,"seq":35,"ms":32320}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","R10k","R47k","","R2k2","R3k3","R1k","","","R100k","","R2k2"],"seq":36,"ms":32340}
+# pond moved to the back
+{"type":"remove","row":3,"col":2,"cell":"R4C3","id":"R47k","seq":37,"ms":34340}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","R10k","","","R2k2","R3k3","R1k","","","R100k","","R2k2"],"seq":38,"ms":34360}
+{"type":"place","row":5,"col":2,"cell":"R6C3","id":"R47k","mv":483,"seq":39,"ms":35560}
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","R10k","","","R2k2","R3k3","R1k","","","R100k","R47k","R2k2"],"seq":40,"ms":35580}
+# ---- end: final board
+{"type":"state","board":"board1","rows":6,"cols":4,"cells":["R22k","","","","R22k","","R2k2","","","R22k","","R2k2","R2k2","R10k","","","R2k2","R3k3","R1k","","","R100k","R47k","R2k2"],"seq":41,"ms":37580}

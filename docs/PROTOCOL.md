@@ -2,7 +2,7 @@
 
 For the Unity side. It describes what the ESP32 board sends over Wi-Fi, in which format, and how board cells map to positions in the Unity virtual space. A Korean copy is in `PROTOCOL.ko.md`.
 
-> The quickest path is `BlockBoardReceiver.cs` + `BlockBoardSpawner.cs` (in `unity/Assets/Scripts/BlockBoard/`). The receiver does all the networking (subscribe, duplicates, lost packets) and gives you three events. The spawner turns cells into world positions and back. Sections 5 and 6 only matter if you write your own receiver.
+> The quickest path is `BlockBoardReceiver.cs` + `BlockBoardSpawner.cs` (in `Assets/Scripts/BlockBoard/`). The receiver does all the networking (subscribe, duplicates, lost packets) and gives you three events. The spawner turns cells into world positions and back. Sections 5 and 6 only matter if you write your own receiver.
 
 ## 1. Overview
 
@@ -87,6 +87,7 @@ Every message has `type`, `seq` (send order, starts at 0, +1 per message) and `m
 | `remove` | a block was lifted | `row`, `col`, `cell`, `id` (the lifted block) |
 | `unknown` | a block with an unlisted voltage was placed | `row`, `col`, `cell`, `mv` |
 | `state` | every second and right after any change | `board`, `rows`, `cols`, `cells` (24 entries) |
+| `prompt` | **not from the board**: from the UI / AI side, or a scenario file | `text`, `source` |
 
 ### Examples
 
@@ -194,6 +195,9 @@ public class MyPlacer : MonoBehaviour
 - `BlockBoardSpawner.cs` spawns a prefab per id on the cell and removes it again. Use it as is or replace `OnPlaced` / `OnRemoved`. Its gizmos draw the 6 × 4 grid in the Scene view.
 
 ## 8. Working without the board
+
+Scenario files replay realistic block input (10 placements, a prompt, then rearranging) without the board, Wi-Fi or Python: see **docs/SCENARIOS.md** (`BlockBoardReplay.cs` in Unity, or `python/tools/replay_board.py`).
+
 
 ```
 python python/tools/fake_board.py --demo     # random place/remove every 1.5 s

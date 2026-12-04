@@ -1,6 +1,6 @@
 // BlockBoardReceiver.cs
 // Receives the messages the block board (ESP32) sends over Wi-Fi (UDP), keeps the state of
-// all 24 cells, and raises events. Message format: see PROTOCOL.md.
+// all 24 cells, and raises events. Message format: see docs/PROTOCOL.md.
 //
 // How to use
 //  1) Add this component to an empty GameObject and press Play.
@@ -15,7 +15,9 @@
 //  - UDP packets can be lost or reordered. The board sends a full "state" every second; the
 //    receiver compares it with its own grid and raises any events that were missed.
 //  - Duplicated or late (old) packets are dropped using the "seq" number. An ESP32 restart is detected.
-//  - Also works with the USB cable fallback (bridge.py forwards to 127.0.0.1:5005).
+//  - Also works with the USB cable fallback (python/tools/bridge.py forwards to 127.0.0.1:5005).
+//  - Without a board or network: turn off useNetwork and let BlockBoardReplay feed a scenario file
+//    through InjectMessage(). Scenario files can also contain "prompt" lines (PromptReceived event).
 
 using System;
 using System.Collections.Concurrent;
@@ -44,6 +46,8 @@ public class BoardMessage
     public string[] cells;   // state: rows*cols entries, index = row * cols + col ("" = empty, "?" = unknown)
     public long seq;         // send order number
     public long ms;          // milliseconds since the ESP32 started
+    public string text;      // prompt: the prompt text (not sent by the board; from the UI / AI side or a scenario file)
+    public string source;    // prompt: where it came from, e.g. "user"
 }
 
 /// <summary>Something that happened on one cell.</summary>
@@ -76,6 +80,9 @@ public class BlockBoardReceiver : MonoBehaviour
     [Tooltip("No message for this many seconds = disconnected")]
     public float timeoutSeconds = 3f;
 
+    [Tooltip("Off = no UDP at all; messages come only from InjectMessage() (for example BlockBoardReplay)")]
+    public bool useNetwork = true;
+
     [Header("Debug")]
     public bool logEvents = true;
     public bool logRawMessages = false;
@@ -88,6 +95,8 @@ public class BlockBoardReceiver : MonoBehaviour
     public event Action<BlockEvent> UnknownBlock;
     /// <summary>Connection to the board started (true) or was lost (false).</summary>
     public event Action<bool> ConnectionChanged;
+    /// <summary>A prompt arrived (for example "cozy warm book popup"). Not sent by the board.</summary>
+    public event Action<string> PromptReceived;
 
     public int Rows { get; private set; }
     public int Cols { get; private set; }
@@ -107,6 +116,7 @@ public class BlockBoardReceiver : MonoBehaviour
     long lastSeq = -1;
     long lastMs = -1;
     int staleCount;
+    string lastPromptKey = "";
 
     class Packet
     {
@@ -140,6 +150,12 @@ public class BlockBoardReceiver : MonoBehaviour
         return "R" + (row + 1) + "C" + (col + 1);
     }
 
+    /// <summary>Feed one JSON message as if it came from the board (used by BlockBoardReplay).</summary>
+    public void InjectMessage(string json)
+    {
+        Handle(json, "replay");
+    }
+
     /// <summary>Ask the ESP32 to send its full state now.</summary>
     public void RequestSync()
     {
@@ -157,7 +173,7 @@ public class BlockBoardReceiver : MonoBehaviour
 
     void OnEnable()
     {
-        Open();
+        if (useNetwork) Open();
     }
 
     void OnDisable()
@@ -315,6 +331,18 @@ public class BlockBoardReceiver : MonoBehaviour
         try { m = JsonUtility.FromJson<BoardMessage>(json); }
         catch (Exception) { return; }
         if (m == null || string.IsNullOrEmpty(m.type)) return;
+
+        if (m.type == "scenario") return;   // header line of a scenario file
+        if (m.type == "prompt")             // prompts are not part of the board's sequence numbers
+        {
+            string key = m.seq + "|" + m.ms + "|" + m.text;
+            if (key == lastPromptKey) return;   // the same prompt delivered twice (two network paths)
+            lastPromptKey = key;
+            lastMessageTime = Time.unscaledTime;
+            if (logEvents) Debug.Log("[BlockBoard] prompt: " + m.text);
+            Raise(PromptReceived, m.text ?? "");
+            return;
+        }
 
         if (m.type == "hello")
         {

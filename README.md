@@ -1,17 +1,18 @@
-# Block board: Wi-Fi + Unity
+# PopBlocks: block board + Unity
 
 The ESP32 block board sends which block sits on which cell over Wi-Fi, and Unity places objects at the matching positions in a virtual space. This repository has everything for that link.
-Message format and coordinates: **docs/PROTOCOL.md**. Korean copies: `docs/README.ko.md`, `docs/PROTOCOL.ko.md`.
+Message format and coordinates: **docs/PROTOCOL.md**. Korean copies: `README.ko.md`, `docs/PROTOCOL.ko.md`.
 
 ## Repository layout
 
 ```
-block-board/
-├─ unity/Assets/Scripts/BlockBoard/   Unity scripts (copy into your Unity project's Assets/ if it lives elsewhere)
-├─ python/tools/                      fake_board.py, udp_monitor.py, bridge.py
-├─ python/requirements.txt            pyserial (only for bridge.py)
-├─ esp32/                             firmware (Junghoon)
-└─ docs/                              README and PROTOCOL (English + Korean)
+PopBlocks/                           Unity project at the repository root
+├─ Assets/Scripts/BlockBoard/        Unity scripts (receiver, spawner, area, replay)
+├─ Assets/BlockBoardScenarios/       scenario files for testing without the board
+├─ python/tools/                     fake_board.py, udp_monitor.py, replay_board.py, bridge.py
+├─ esp32/                            firmware (Junghoon)
+├─ docs/                             PROTOCOL (English + Korean), SCENARIOS
+└─ README.md, README.ko.md
 ```
 
 ## Who does what
@@ -19,15 +20,18 @@ block-board/
 | Part | Owner | Files |
 |---|---|---|
 | Board hardware, firmware, Wi-Fi setup | Junghoon | `esp32/` (comments in Korean), `python/tools/bridge.py` |
-| Unity virtual space, coordinates, placement | Unity teammate | `unity/Assets/Scripts/BlockBoard/`, `docs/PROTOCOL.md`, `python/tools/fake_board.py` |
+| Unity virtual space, coordinates, placement | Unity teammate | `Assets/Scripts/BlockBoard/`, `docs/PROTOCOL.md`, `python/tools/fake_board.py` |
 
 ## Files
 
 | File | Runs on | What it does |
 |---|---|---|
-| `unity/Assets/Scripts/BlockBoard/BlockBoardReceiver.cs` | Unity | UDP receive, subscribe, lost-packet recovery, cell state. Events `BlockPlaced`, `BlockRemoved`, `UnknownBlock` |
-| `unity/Assets/Scripts/BlockBoard/BlockBoardSpawner.cs` | Unity | Example: cell ↔ world position (`CellToWorld`, `TryWorldToCell`), spawns a prefab per block id |
-| `unity/Assets/Scripts/BlockBoard/BlockBoardArea.cs` | Unity | Skeleton: life-size board area on the floor (outline, grid, labels, standing zone), placed in front of the user at start; links the spawner |
+| `Assets/Scripts/BlockBoard/BlockBoardReceiver.cs` | Unity | UDP receive, subscribe, lost-packet recovery, cell state. Events `BlockPlaced`, `BlockRemoved`, `UnknownBlock` |
+| `Assets/Scripts/BlockBoard/BlockBoardSpawner.cs` | Unity | Example: cell ↔ world position (`CellToWorld`, `TryWorldToCell`), spawns a prefab per block id |
+| `Assets/Scripts/BlockBoard/BlockBoardArea.cs` | Unity | Skeleton: life-size board area on the floor (outline, grid, labels, standing zone), placed in front of the user at start; links the spawner |
+| `Assets/Scripts/BlockBoard/BlockBoardReplay.cs` | Unity | Plays a scenario file into the receiver (no board, no network); receiver `Use Network` off |
+| `Assets/BlockBoardScenarios/*.txt` | Unity / PC | Three block-input scenarios with a prompt (docs/SCENARIOS.md) |
+| `python/tools/replay_board.py` | PC | Plays a scenario file over UDP like the real board |
 | `python/tools/fake_board.py` | PC | Fake board that sends the same messages, for working without the hardware |
 | `python/tools/udp_monitor.py` | PC | Prints the board's messages without Unity (network check) |
 | `python/tools/bridge.py` | PC | Fallback without Wi-Fi: USB cable → Unity |
@@ -41,7 +45,7 @@ Add `BlockBoardArea` and `BlockBoardSpawner` to one object (`BoardArea`), and `B
 
 ## Unity: start without the board
 
-1. The two scripts are in `unity/Assets/Scripts/BlockBoard/`. If your Unity project is not the `unity/` folder of this repository, copy that `BlockBoard` folder into your project's `Assets/`.
+1. The two scripts are in `Assets/Scripts/BlockBoard/`. They are already in this Unity project.
 2. Create an empty GameObject and add both components.
 3. Optional: create an empty child at the board's front-left corner and assign it to the spawner's `Board Origin`. Set `Cell Size`.
 4. Press Play, then in a terminal run `python python/tools/fake_board.py --demo` (Python 3, no extra packages).

@@ -1,0 +1,18 @@
+{
+ "load_s": 3.8,
+ "tea_counter": 0.98,
+ "tea_shelf": 0.98,
+ "tea_photo": 0.97,
+ "tea_bench": 0.98,
+ "neon_counter": 0.98,
+ "neon_shelf": 0.98,
+ "neon_photo": 0.98,
+ "neon_bench": 0.99,
+ "scene_persp_tea": 2.28,
+ "scene_persp_neon": 2.22,
+ "scene_top_tea": 2.24,
+ "scene_top_neon": 2.21,
+ "peak_vram_gb": 19.0,
+ "refine_persp_tea": 2.22,
+ "refine_persp_neon": 2.21
+}

@@ -1,0 +1,12 @@
+{
+  "name": "bench_objects",
+  "venue": { "size": [8.0, 3.0], "wall_height": 3.0, "walls": [] },
+  "block_types": { "double": { "size": [1.6, 0.8, 0.8] } },
+  "max_object_height": 2.4,
+  "blocks": [
+    { "id": "counter", "type": "double", "pos": [-3.0, 0], "yaw": 0 },
+    { "id": "shelf",   "type": "double", "pos": [-1.0, 0], "yaw": 0 },
+    { "id": "photo",   "type": "double", "pos": [1.0, 0],  "yaw": 0 },
+    { "id": "bench",   "type": "double", "pos": [3.0, 0],  "yaw": 0 }
+  ]
+}

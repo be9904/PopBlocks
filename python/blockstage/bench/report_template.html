@@ -1,0 +1,104 @@
+<title>Blockstage 모델 비교</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+KR:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: a lab notebook page. One reading column; the wide comparison sheet and tables scroll inside their own frames. */
+:root {
+  --bg: #eef0f1; --surface: #f9fafa; --line: #d3d8db; --fg: #1c2327; --muted: #5d6a71; --accent: #0b6e8f;
+  --good: #1f7a4d; --warn: #9a6200; --bad: #b3372f;
+  --font-display: "Space Grotesk", "IBM Plex Sans KR", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans KR", system-ui, -apple-system, "Malgun Gothic", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #15191b; --surface: #1d2326; --line: #323b40; --fg: #e6ebed; --muted: #94a2a9; --accent: #5cc3e6;
+  --good: #5fca95; --warn: #e0b04e; --bad: #f08a80; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #15191b; --surface: #1d2326; --line: #323b40; --fg: #e6ebed; --muted: #94a2a9; --accent: #5cc3e6;
+  --good: #5fca95; --warn: #e0b04e; --bad: #f08a80; color-scheme: dark }
+*, *::before, *::after { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.65;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 28px 56px; }
+.wrap { max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 36px; }
+section { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+h1 { font-family: var(--font-display); font-size: 30px; line-height: 1.2; margin: 0; letter-spacing: -0.01em; text-wrap: balance; }
+h2 { font-family: var(--font-display); font-size: 20px; margin: 0; text-wrap: balance; }
+p { margin: 0; max-width: 68ch; }
+.lede { color: var(--muted); }
+.meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted); letter-spacing: .04em; }
+.scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--font-mono); font-weight: 500; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td:first-child { font-weight: 600; min-width: 150px; }
+.g { color: var(--good); font-weight: 600; } .w { color: var(--warn); font-weight: 600; } .b { color: var(--bad); font-weight: 600; }
+.sheet img { display: block; min-width: 900px; width: 100%; }
+.pairs { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+figure { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+figure img { width: 100%; border-radius: 6px; border: 1px solid var(--line); display: block; }
+figcaption { font-size: 13px; color: var(--muted); }
+figcaption b { color: var(--fg); font-weight: 600; }
+ul { margin: 0; padding-left: 20px; max-width: 68ch; display: flex; flex-direction: column; gap: 6px; }
+.rec { border-left: 3px solid var(--accent); padding: 4px 0 4px 16px; display: flex; flex-direction: column; gap: 8px; }
+code { font-family: var(--font-mono); font-size: 13px; }
+</style>
+<div class="wrap">
+  <section>
+    <div class="meta">BLOCKSTAGE · RTX 5090 1장 · 프롬프트 8개 (오브젝트 4종 × 스타일 2종) · seed 0, 각 1회</div>
+    <h1>블록 하나를 3D 오브젝트로 바꾸는 세 가지 방식 비교</h1>
+    <p class="lede">치수와 배치가 중요한 집기는 Claude가, 질감과 디테일은 이미지 모델을 거친 TRELLIS가 낫습니다. 장면 한 장을 실사처럼 보여 주는 데는 Claude가 만든 3D를 FLUX.2 klein에 넣는 조합이 가장 잘 나왔습니다.</p>
+  </section>
+
+  <section>
+    <h2>요약</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>방식</th><th>오브젝트당 시간</th><th>GPU 메모리</th><th>스타일 반영</th><th>오브젝트 완성도</th><th>블록에 맞추기</th></tr></thead>
+      <tbody>
+        <tr><td>Claude shape program</td><td class="num">10–28 s</td><td class="num">없음 (API)</td><td><span class="g">좋음</span> 색·재질·네온 조명까지 지시대로</td><td><span class="w">중간</span> 형태는 정확, 표면은 단색 로우폴리</td><td><span class="g">정확</span> 치수를 직접 계산, 앞뒤 방향 고정</td></tr>
+        <tr><td>TRELLIS text-xlarge<br>(text→3D)</td><td class="num">14–24 s</td><td class="num">12 GB</td><td><span class="w">중간</span> 분위기는 맞지만 과장됨</td><td><span class="w">들쭉날쭉</span> 디테일은 많으나 프롬프트에서 벗어남 (벤치→소파, 포토존→작은 방)</td><td><span class="w">후처리 필요</span> 스케일 맞춤</td></tr>
+        <tr><td>FLUX.2 klein → TRELLIS image-large<br>(text→이미지→3D)</td><td class="num">1 s + 14–38 s</td><td class="num">19 GB / 14 GB</td><td><span class="g">좋음</span> 이미지 단계에서 스타일이 정해짐. 단 네온 발광은 3D에서 사라짐</td><td><span class="g">가장 좋음</span> 텍스처 있는 깔끔한 메시</td><td><span class="w">후처리 필요</span> 스케일 맞춤, 앞뒤 방향이 틀리는 경우 있음</td></tr>
+      </tbody>
+    </table></div>
+    <p class="lede">TRELLIS 시간은 샘플링 약 4초 + 텍스처 굽기·GLB 저장 10–29초입니다. 모델 로드(20–27초)는 한 번만 들고 위 시간에서 뺐습니다. Claude로 12개 블록 장면 전체를 한 번에 만들면 122–139초입니다.</p>
+  </section>
+
+  <section>
+    <h2>같은 프롬프트, 같은 카메라</h2>
+    <p class="lede">첫 열은 FLUX.2 klein이 만든 2D 이미지(마지막 열의 입력)이고, 나머지 세 열은 3D 결과를 Blender에서 같은 조건으로 렌더한 것입니다. 좌하단 숫자는 생성 시간입니다.</p>
+    <div class="scroll sheet"><img src="web/comparison.jpg" alt="8개 프롬프트에 대한 세 가지 방식의 결과 비교 시트"></div>
+  </section>
+
+  <section>
+    <h2>장면 전체: 2D 이미지 경로</h2>
+    <p>FLUX.2 klein에 장면 렌더와 컨셉 문장을 주고 한 장을 다시 그리게 했습니다. 장당 2.2초입니다.</p>
+    <div class="pairs">
+      <figure><img src="web/gray.jpg" alt="회색 블록만 놓인 입력 렌더"><figcaption><b>입력 A</b> 그레이박스 렌더</figcaption></figure>
+      <figure><img src="web/edit_tea.jpg" alt="블록이 나무 상자로 바뀐 티하우스 이미지"><figcaption><b>A → klein, 티하우스</b> 배치는 유지되지만 블록이 가구가 되지 않고 나무 상자로 남음</figcaption></figure>
+      <figure><img src="web/edit_neon.jpg" alt="블록이 네온 상자로 바뀐 이미지"><figcaption><b>A → klein, 네온</b> 같은 한계. 모든 블록이 진열대 상자가 됨</figcaption></figure>
+      <figure><img src="web/claude_tea.jpg" alt="Claude가 만든 티하우스 3D 장면 렌더"><figcaption><b>입력 B</b> Claude가 id·위치만 받아 만든 3D 장면</figcaption></figure>
+      <figure><img src="web/refine_tea.jpg" alt="실사처럼 바뀐 티하우스 장면"><figcaption><b>B → klein, 티하우스</b> 가구 종류와 위치를 유지한 채 재질·조명이 실사처럼 바뀜</figcaption></figure>
+      <figure><img src="web/refine_neon.jpg" alt="실사처럼 바뀐 네온 스니커즈 매장"><figcaption><b>B → klein, 네온</b> 분위기는 가장 좋지만 일부 가구의 모양과 위치가 조금 바뀜</figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>권장 구성</h2>
+    <div class="rec">
+      <p><b>1단계.</b> 블록 id·위치 + 컨셉 문장 → Claude가 장면 전체를 3D로 생성. 블록을 옮기면 형상이 그대로 따라오고 다시 생성할 필요가 없습니다.</p>
+      <p><b>2단계.</b> 그 장면 렌더 → FLUX.2 klein으로 실사 컨셉 이미지(2초). 발주처에 보여 줄 그림은 여기서 나옵니다.</p>
+      <p><b>3단계(선택).</b> 디테일이 필요한 몇 개 블록만 klein → TRELLIS로 텍스처 메시를 만들어 Claude 형상과 교체.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>알아둘 한계</h2>
+    <ul>
+      <li>프롬프트당 seed 하나로 한 번씩만 돌렸습니다. 확산 모델은 seed에 따라 결과가 크게 달라질 수 있습니다.</li>
+      <li>스타일 반영과 완성도는 렌더를 눈으로 보고 매긴 평가이고, 수치 지표는 쓰지 않았습니다.</li>
+      <li>TRELLIS 결과는 비교를 위해 블록 폭에 맞춰 균등 스케일만 했습니다. 실제 장면에 넣는 연결(블록 바닥 면적 맞춤, 앞면 방향 정렬)은 아직 만들지 않았습니다.</li>
+      <li>TRELLIS.2(DINOv3가 토큰 필요), Hunyuan3D(라이선스가 한국 제외), Z-Image-Turbo(33 GB)는 이번 비교에서 뺐습니다.</li>
+    </ul>
+  </section>
+</div>

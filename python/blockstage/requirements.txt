@@ -1,0 +1,6 @@
+# 기본 기능(gen.py, render.py, build_viewer.py)용. Python 3.10 기준.
+bpy==4.0.0        # Blender를 파이썬 모듈로 사용 (render.py, bench/render_sheet.py). Python 3.10 전용 휠
+pillow
+numpy
+# 데모 영상 녹화(record_demo.py)를 쓸 때만:
+# playwright      # 설치 후 `playwright install chromium`, 그리고 ffmpeg 필요

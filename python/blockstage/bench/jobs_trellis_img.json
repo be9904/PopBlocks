@@ -1,0 +1,42 @@
+[
+ {
+  "image": "out/klein_img/tea_counter.png",
+  "out": "out/trellis_img/tea_counter.glb",
+  "key": "tea_counter"
+ },
+ {
+  "image": "out/klein_img/tea_shelf.png",
+  "out": "out/trellis_img/tea_shelf.glb",
+  "key": "tea_shelf"
+ },
+ {
+  "image": "out/klein_img/tea_photo.png",
+  "out": "out/trellis_img/tea_photo.glb",
+  "key": "tea_photo"
+ },
+ {
+  "image": "out/klein_img/tea_bench.png",
+  "out": "out/trellis_img/tea_bench.glb",
+  "key": "tea_bench"
+ },
+ {
+  "image": "out/klein_img/neon_counter.png",
+  "out": "out/trellis_img/neon_counter.glb",
+  "key": "neon_counter"
+ },
+ {
+  "image": "out/klein_img/neon_shelf.png",
+  "out": "out/trellis_img/neon_shelf.glb",
+  "key": "neon_shelf"
+ },
+ {
+  "image": "out/klein_img/neon_photo.png",
+  "out": "out/trellis_img/neon_photo.glb",
+  "key": "neon_photo"
+ },
+ {
+  "image": "out/klein_img/neon_bench.png",
+  "out": "out/trellis_img/neon_bench.glb",
+  "key": "neon_bench"
+ }
+]

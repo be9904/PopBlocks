@@ -1,0 +1,45 @@
+{
+  "scene": "popup_store_layout_02",
+  "resolution": [
+    1280,
+    960
+  ],
+  "views": {
+    "persp": {
+      "depth_near_m": 6.815,
+      "depth_far_m": 20.315,
+      "camera_pos": [
+        6.5,
+        -9.5,
+        7.0
+      ],
+      "camera_aim": [
+        0.0,
+        0.20000000298023224,
+        0.6000000238418579
+      ],
+      "lens_mm": 32
+    },
+    "top": {
+      "depth_near_m": 17.0,
+      "depth_far_m": 20.1,
+      "ortho_width_m": 8.96
+    }
+  },
+  "seg_palette": {
+    "background": "#000000",
+    "board": "#282828",
+    "B01": "#f23d3d",
+    "B02": "#f2973d",
+    "B03": "#f2f23d",
+    "B04": "#97f23d",
+    "B05": "#3df23d",
+    "B06": "#3df297",
+    "B07": "#3df2f2",
+    "B08": "#3d97f2",
+    "B09": "#3d3df2",
+    "B10": "#973df2",
+    "B11": "#f23df2",
+    "B12": "#f23d97"
+  }
+}

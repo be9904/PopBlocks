@@ -1,0 +1,42 @@
+[
+ {
+  "text": "a retail checkout counter with a slatted front panel and a flat countertop, minimal Korean tea house pop-up style, warm oak wood, cream linen, sage green accents",
+  "out": "out/trellis_text/tea_counter.glb",
+  "key": "tea_counter"
+ },
+ {
+  "text": "a tall open display shelving unit with four shelves holding rows of small products, minimal Korean tea house pop-up style, warm oak wood, cream linen, sage green accents",
+  "out": "out/trellis_text/tea_shelf.glb",
+  "key": "tea_shelf"
+ },
+ {
+  "text": "a photo zone backdrop wall with a large glowing circular light ring, standing on a low platform, minimal Korean tea house pop-up style, warm oak wood, cream linen, sage green accents",
+  "out": "out/trellis_text/tea_photo.glb",
+  "key": "tea_photo"
+ },
+ {
+  "text": "a long low bench seat with two cushions, minimal Korean tea house pop-up style, warm oak wood, cream linen, sage green accents",
+  "out": "out/trellis_text/tea_bench.glb",
+  "key": "tea_bench"
+ },
+ {
+  "text": "a retail checkout counter with a slatted front panel and a flat countertop, cyberpunk sneaker drop pop-up style, matte black metal and concrete, glowing magenta and cyan neon light strips",
+  "out": "out/trellis_text/neon_counter.glb",
+  "key": "neon_counter"
+ },
+ {
+  "text": "a tall open display shelving unit with four shelves holding rows of small products, cyberpunk sneaker drop pop-up style, matte black metal and concrete, glowing magenta and cyan neon light strips",
+  "out": "out/trellis_text/neon_shelf.glb",
+  "key": "neon_shelf"
+ },
+ {
+  "text": "a photo zone backdrop wall with a large glowing circular light ring, standing on a low platform, cyberpunk sneaker drop pop-up style, matte black metal and concrete, glowing magenta and cyan neon light strips",
+  "out": "out/trellis_text/neon_photo.glb",
+  "key": "neon_photo"
+ },
+ {
+  "text": "a long low bench seat with two cushions, cyberpunk sneaker drop pop-up style, matte black metal and concrete, glowing magenta and cyan neon light strips",
+  "out": "out/trellis_text/neon_bench.glb",
+  "key": "neon_bench"
+ }
+]

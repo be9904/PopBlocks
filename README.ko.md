@@ -1,17 +1,18 @@
-# 블럭 보드 Wi-Fi + Unity
+# PopBlocks: 블럭 보드 + Unity
 
 ESP32 블럭 보드가 Wi-Fi로 PC에 블럭 위치를 보내고, Unity가 받아서 그 칸에 물건을 놓는 데 필요한 파일이에요.
-메시지 형식은 **docs/PROTOCOL.ko.md**(한국어), **docs/PROTOCOL.md**(영어, 외국인 팀원용)에 있어요. 영어 안내는 docs/README.md예요.
+메시지 형식은 **docs/PROTOCOL.ko.md**(한국어), **docs/PROTOCOL.md**(영어, 외국인 팀원용)에 있어요. 영어 안내는 README.md예요.
 
 ## 저장소 구조
 
 ```
-block-board/
-├─ unity/Assets/Scripts/BlockBoard/   Unity 스크립트 (Unity 프로젝트가 다른 곳에 있으면 그 Assets/ 안으로 복사)
-├─ python/tools/                      fake_board.py, udp_monitor.py, bridge.py
-├─ python/requirements.txt            pyserial (bridge.py에만 필요)
-├─ esp32/                             펌웨어 (Wi-Fi 버전, v3)
-└─ docs/                              README, PROTOCOL (영어, 한국어)
+PopBlocks/                           저장소 맨 위가 Unity 프로젝트
+├─ Assets/Scripts/BlockBoard/        Unity 스크립트 (receiver, spawner, area, replay)
+├─ Assets/BlockBoardScenarios/       보드 없이 시험하는 시나리오 파일
+├─ python/tools/                     fake_board.py, udp_monitor.py, replay_board.py, bridge.py
+├─ esp32/                            펌웨어 (Wi-Fi 버전, v3)
+├─ docs/                             PROTOCOL (영어, 한국어), SCENARIOS
+└─ README.md, README.ko.md
 ```
  Unity 스크립트와 PC 도구의 주석과 출력은 팀원을 위해 영어로 되어 있어요.
 
@@ -21,14 +22,17 @@ block-board/
 |---|---|---|
 | `esp32/block_scanner_v3/block_scanner_v3.ino` | ESP32 | Wi-Fi 없는 이전 버전 (실제 보드에서 시험 완료) |
 | `esp32/block_scanner_wifi/block_scanner_wifi.ino` | ESP32 | 블럭 인식 + Wi-Fi(UDP)로 JSON 전송. 시리얼 모니터 출력은 지금처럼 보기 편한 모드 |
-| `unity/Assets/Scripts/BlockBoard/BlockBoardReceiver.cs` | Unity | UDP 받기, 구독, 빠진 패킷 복구, 칸 상태 관리. 이벤트 `BlockPlaced`, `BlockRemoved`, `UnknownBlock` |
-| `unity/Assets/Scripts/BlockBoard/BlockBoardSpawner.cs` | Unity | 예제: 이벤트를 받아 칸 위치에 프리팹을 만들고 지움 |
-| `unity/Assets/Scripts/BlockBoard/BlockBoardArea.cs` | Unity | 뼈대: 바닥에 실제 크기 보드 영역(테두리, 칸, 라벨, 서 있는 공간)을 그리고 시작할 때 사용자 앞에 놓음. 스포너와 연결 |
+| `Assets/Scripts/BlockBoard/BlockBoardReceiver.cs` | Unity | UDP 받기, 구독, 빠진 패킷 복구, 칸 상태 관리. 이벤트 `BlockPlaced`, `BlockRemoved`, `UnknownBlock` |
+| `Assets/Scripts/BlockBoard/BlockBoardSpawner.cs` | Unity | 예제: 이벤트를 받아 칸 위치에 프리팹을 만들고 지움 |
+| `Assets/Scripts/BlockBoard/BlockBoardArea.cs` | Unity | 뼈대: 바닥에 실제 크기 보드 영역(테두리, 칸, 라벨, 서 있는 공간)을 그리고 시작할 때 사용자 앞에 놓음. 스포너와 연결 |
+| `Assets/Scripts/BlockBoard/BlockBoardReplay.cs` | Unity | 시나리오 파일을 리시버에 재생 (보드, 네트워크 없이). 리시버의 `Use Network`를 끄고 사용 |
+| `Assets/BlockBoardScenarios/*.txt` | Unity / PC | 프롬프트가 포함된 블럭 입력 시나리오 3개 (docs/SCENARIOS.md) |
+| `python/tools/replay_board.py` | PC | 시나리오 파일을 실제 보드처럼 UDP로 재생 |
 | `python/tools/udp_monitor.py` | PC | Unity 없이 Wi-Fi 메시지가 오는지 확인 |
 | `python/tools/fake_board.py` | PC | 보드 없이 Unity 개발용 가짜 보드 |
 | `python/tools/bridge.py` | PC | Wi-Fi가 안 될 때 USB 선으로 받아 Unity에 넘김 (예비용) |
 | `docs/PROTOCOL.md`, `docs/PROTOCOL.ko.md` | 문서 | 메시지 형식, 좌표, 받는 규칙 (영어, 한국어) |
-| `docs/README.md`, `docs/README.ko.md` | 문서 | 이 안내 (영어, 한국어) |
+| `README.md`, `README.ko.md` | 문서 | 이 안내 (영어, 한국어) |
 
 ## 1. 네트워크 고르기
 
@@ -69,7 +73,7 @@ python python/tools/udp_monitor.py --esp 192.168.0.23   # 안 되면 ESP32 주�
 
 ## 4. Unity
 
-1. `unity/Assets/Scripts/BlockBoard/`의 두 스크립트를 Unity 프로젝트의 `Assets/` 아래에 넣어요 (저장소의 `unity/`가 Unity 프로젝트면 이미 들어 있어요).
+1. `Assets/Scripts/BlockBoard/`의 두 스크립트를 Unity 프로젝트의 `Assets/` 아래에 넣어요 (이 저장소가 Unity 프로젝트라 이미 들어 있어요).
 2. 빈 GameObject를 만들고 두 스크립트를 붙여요.
 3. Play. Console에 `[BlockBoard] Board connected`가 나오고, 블럭을 놓으면 그 칸에 색 큐브가 생겨요.
 4. 연결이 안 되면 Receiver의 `Esp Address`에 시리얼 모니터에 나온 ESP32 주소를 적어요.

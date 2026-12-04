@@ -1,0 +1,26 @@
+{
+  "name": "popup_store_layout_02",
+  "units": "m",
+  "axes": "z-up, origin at venue centre, +y = back wall, -y = entrance side. yaw in degrees about z. Block front face = local -y.",
+  "venue": { "size": [8.0, 6.0], "wall_height": 3.0, "walls": ["back", "left"] },
+  "physical_board": { "scale": "1:20", "board_mm": [400, 300], "note": "unit block = 40 mm cube, double = two units joined side by side (80x40x40 mm)" },
+  "block_types": {
+    "unit":   { "size": [0.8, 0.8, 0.8] },
+    "double": { "size": [1.6, 0.8, 0.8] }
+  },
+  "max_object_height": 2.4,
+  "blocks": [
+    { "id": "B01", "type": "double", "pos": [2.8, 1.9],   "yaw": 0 },
+    { "id": "B02", "type": "double", "pos": [0.0, 0.0],   "yaw": 0 },
+    { "id": "B03", "type": "double", "pos": [-2.0, 2.5],  "yaw": 0 },
+    { "id": "B04", "type": "double", "pos": [0.0, 2.5],   "yaw": 0 },
+    { "id": "B05", "type": "double", "pos": [-3.5, 0.3],  "yaw": 90 },
+    { "id": "B06", "type": "double", "pos": [2.8, -1.7],  "yaw": -25 },
+    { "id": "B07", "type": "double", "pos": [-1.6, -1.9], "yaw": 0 },
+    { "id": "B08", "type": "unit",   "pos": [-3.5, 2.5],  "yaw": 0 },
+    { "id": "B09", "type": "unit",   "pos": [0.3, -2.5],  "yaw": 0 },
+    { "id": "B10", "type": "unit",   "pos": [-1.9, 0.7],  "yaw": 0 },
+    { "id": "B11", "type": "unit",   "pos": [1.7, 0.7],   "yaw": 0 },
+    { "id": "B12", "type": "unit",   "pos": [-3.4, -2.4], "yaw": 0 }
+  ]
+}

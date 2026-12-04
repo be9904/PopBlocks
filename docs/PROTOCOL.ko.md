@@ -2,7 +2,7 @@
 
 Unity 쪽 구현을 위한 문서예요. ESP32 보드가 Wi-Fi로 무엇을, 어떤 형식으로 보내는지 정리했어요. 영어판은 PROTOCOL.md예요.
 
-> 바로 쓰려면 `unity/Assets/Scripts/BlockBoard/BlockBoardReceiver.cs`를 쓰세요. 아래 네트워크 처리(구독, 중복 제거, 빠진 패킷 복구)를 전부 해 주고, 이벤트 3개만 받으면 돼요. 직접 구현할 때만 4장과 6장을 자세히 보면 돼요.
+> 바로 쓰려면 `Assets/Scripts/BlockBoard/BlockBoardReceiver.cs`를 쓰세요. 아래 네트워크 처리(구독, 중복 제거, 빠진 패킷 복구)를 전부 해 주고, 이벤트 3개만 받으면 돼요. 직접 구현할 때만 4장과 6장을 자세히 보면 돼요.
 
 ## 1. 한눈에
 
@@ -59,6 +59,7 @@ ESP32 (보드)  ──UDP 5005, JSON──▶  PC (Unity)
 | `remove` | 칸에서 블럭을 뗐을 때 | `row`, `col`, `cell`, `id`(뗀 블럭) |
 | `unknown` | 표에 없는 전압의 블럭이 놓였을 때 | `row`, `col`, `cell`, `mv` |
 | `state` | 1초마다 + 칸이 바뀔 때마다 | `board`, `rows`, `cols`, `cells`(24개) |
+| `prompt` | **보드가 보내지 않음**: UI나 AI 쪽, 또는 시나리오 파일 | `text`, `source` |
 
 ### 예시
 
@@ -162,6 +163,9 @@ public class MyPlacer : MonoBehaviour
 - Play를 시작하면 ESP32가 지금 놓인 블럭을 `state`로 보내 주기 때문에, 이미 놓여 있던 블럭도 `BlockPlaced`로 들어와요 (`mv`는 -1).
 
 ## 8. 보드 없이 개발하기
+
+보드, Wi-Fi, Python 없이 블럭 입력(블럭 10개 배치, 프롬프트, 재배치)을 재생하는 시나리오 파일이 있어요. **docs/SCENARIOS.md**(영어)를 보세요. Unity에서는 `BlockBoardReplay.cs`, PC에서는 `python/tools/replay_board.py`로 재생해요.
+
 
 ```
 python python/tools/fake_board.py --demo     # 1.5초마다 무작위로 놓고 떼기
