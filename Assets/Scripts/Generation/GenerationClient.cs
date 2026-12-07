@@ -392,8 +392,8 @@ public class GenerationClient : MonoBehaviour
         if (!string.IsNullOrEmpty(title)) Title = title;
         var env = PopJson.Obj(job, "env");
         if (env == null) return;
-        if (PopJson.Has(env, "floor")) FloorColor = ShapeProgramBuilder.ParseColor(PopJson.Str(env, "floor"));
-        if (PopJson.Has(env, "wall")) WallColor = ShapeProgramBuilder.ParseColor(PopJson.Str(env, "wall"));
+        if (PopJson.Has(env, "floor")) FloorColor = GenShapeBuilder.ParseColor(PopJson.Str(env, "floor"));
+        if (PopJson.Has(env, "wall")) WallColor = GenShapeBuilder.ParseColor(PopJson.Str(env, "wall"));
         if (floorRenderer != null && FloorColor.HasValue)
         {
             var m = floorRenderer.material;   // instance, so the shared asset is not changed
@@ -424,7 +424,7 @@ public class GenerationClient : MonoBehaviour
                 try
                 {
                     var warnings = new List<string>();
-                    template = ShapeProgramBuilder.Build(text, name, materials.Get, warnings);
+                    template = GenShapeBuilder.Build(text, name, materials.Get, warnings);
                     template.transform.SetParent(templateRoot, false);
                     foreach (var w in warnings) Debug.LogWarning("[Generation] " + info.id + ": " + w);
                 }

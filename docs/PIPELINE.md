@@ -21,7 +21,7 @@
             │ ◄──── GET /jobs/<id> (poll) ─── │  mock / mock_glb: instant fake objects
             │ ◄──── GET /files/<name> ─────── │  cache: same prompt + type → no new generation
             ▼
- ShapeProgramBuilder (.json)  or  GlbObjectLoader (.glb, glTFast)
+ GenShapeBuilder (.json)  or  GlbObjectLoader (.glb, glTFast)
             ▼
  hidden template per block type  ──►  BlockBoardSpawner.SetGeneratedPrefab(id, template)
                                       every cell with that id shows a copy, now and later
@@ -119,7 +119,7 @@ Shape program file (`kind: "shape"`): `{"label": "...", "prompt": "...", "parts"
 | | x | y | z | origin | front |
 |---|---|---|---|---|---|
 | shape program | right | back (away from the person) | up | footprint centre on the floor | −y |
-| Unity (ShapeProgramBuilder) | X = x | Y = z | Z = y | same point = template pivot | −Z, toward row R1 |
+| Unity (GenShapeBuilder) | X = x | Y = z | Z = y | same point = template pivot | −Z, toward row R1 |
 | `.glb` written by the server | X = x | Y = z | Z = −y | same | +Z (glTF convention) |
 
 - The template pivot is the footprint centre on the floor, so `BlockBoardSpawner` puts it at `CellToLocal(row, col)` with no offset.
@@ -131,7 +131,7 @@ Shape program file (`kind: "shape"`): `{"label": "...", "prompt": "...", "parts"
 | Script | What it does |
 |---|---|
 | `GenerationClient.cs` | Talks to the server, keeps one hidden template per block type, calls `spawner.SetGeneratedPrefab`. Public API: `Generate(prompt)`, `GenerateTypes(ids)`, `ClearGenerated()`, `GetTemplate(id)`. Events: `Started`, `ObjectReady(id, template)`, `Finished(jobId)`, `Failed(message)`. State: `Status`, `Title`, `FloorColor`, `WallColor`, `Objects` |
-| `ShapeProgramBuilder.cs` | Shape program JSON → one Mesh with one submesh per colour/material. `ShapeMaterials` clones the Inspector materials (matte, metal, glass, emit) or creates URP Lit ones |
+| `GenShapeBuilder.cs` | Shape program JSON → one Mesh with one submesh per colour/material. `ShapeMaterials` clones the Inspector materials (matte, metal, glass, emit) or creates URP Lit ones |
 | `GlbObjectLoader.cs` | `.glb` → GameObject with glTFast, found by reflection (the project compiles without it); `WrapAndFit` |
 | `PopJson.cs` | Small JSON reader/writer (shape programs have optional fields that JsonUtility cannot read) |
 | `GenerationDebugPanel.cs` | On-screen prompt box, mode buttons and per-object status (Editor / desktop) |

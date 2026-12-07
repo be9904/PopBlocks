@@ -1,4 +1,4 @@
-// ShapeProgramBuilder.cs
+// GenShapeBuilder.cs
 // Builds a Unity GameObject from a blockstage shape program (python/blockstage/SHAPE_SPEC.md):
 // a JSON list of primitive parts (box, cyl, sph, tor) with colour, material hint, rotation and repeats.
 // One Mesh per object, one submesh per (colour, material hint). Same tessellation as
@@ -17,7 +17,7 @@ using System.Globalization;
 using UnityEngine;
 using UnityEngine.Rendering;
 
-public static class ShapeProgramBuilder
+public static class GenShapeBuilder
 {
     public const int CylSeg = 24, SphU = 24, SphV = 12, TorSeg = 32, TorTube = 12;
 

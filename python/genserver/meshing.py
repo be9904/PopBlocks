@@ -1,7 +1,7 @@
 """Shape program (blockstage SHAPE_SPEC.md) -> triangle mesh -> GLB / OBJ files.
 
 Standard library only. The tessellation and the part transform are the same as
-Assets/Scripts/Generation/ShapeProgramBuilder.cs and blockstage/render.py:
+Assets/Scripts/Generation/GenShapeBuilder.cs and blockstage/render.py:
 
     vertex = T(p) * Rot(rot) * AxisRot(axis) * Scale(s) * canonical_vertex
 

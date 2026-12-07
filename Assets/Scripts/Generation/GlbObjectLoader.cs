@@ -5,7 +5,7 @@
 // glTFast is optional: install it with Package Manager > + > Add package by name >
 // "com.unity.cloud.gltfast". This script finds it by reflection, so the project compiles with or
 // without it and nothing else has to be set up. Without glTFast, IsAvailable is false and only the
-// shape-program objects (built by ShapeProgramBuilder) can be shown.
+// shape-program objects (built by GenShapeBuilder) can be shown.
 // Device builds (IL2CPP): if GLB objects stay empty in a build but work in the Editor, add a link.xml
 // with <assembly fullname="glTFast" preserve="all"/> (see docs/PIPELINE.md).
 

@@ -42,7 +42,7 @@ PopBlocks/                           Unity project at the repository root
 | `esp32/block_scanner_wifi/block_scanner_wifi.ino` | ESP32 | Block detection + Wi-Fi (UDP) sender |
 | `esp32/block_scanner_v3/block_scanner_v3.ino` | ESP32 | Earlier version without Wi-Fi (tested on the real board) |
 | `Assets/Scripts/Generation/GenerationClient.cs` | Unity | Sends the prompt + board to the AI server, builds one object per block type, hands it to the spawner (`SetGeneratedPrefab`) |
-| `Assets/Scripts/Generation/ShapeProgramBuilder.cs` | Unity | Shape program JSON (Claude output) → mesh, no package needed |
+| `Assets/Scripts/Generation/GenShapeBuilder.cs` | Unity | Shape program JSON (Claude output) → mesh, no package needed |
 | `Assets/Scripts/Generation/GlbObjectLoader.cs` | Unity | `.glb` meshes (TRELLIS) via the glTFast package, fitted to a cell |
 | `Assets/Scripts/Generation/GenerationDebugPanel.cs` | Unity | On-screen prompt box and status for testing |
 | `python/genserver/genserver.py` | PC / GPU machine | AI generation server. Modes: `claude` (main), `flux_trellis`, `mock`, `mock_glb` |
