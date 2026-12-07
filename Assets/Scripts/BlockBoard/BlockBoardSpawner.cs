@@ -8,6 +8,7 @@
 //  - +X = C1 → C4 (right), +Z = R1 → R6 (away from the user), +Y = up
 //  - center of cell (row, col) = ((col + 0.5) * cellSize, 0, (row + 0.5) * cellSize) in boardOrigin space
 //  - move, rotate or scale boardOrigin and the whole virtual board follows (useful for AR later)
+//  - the math lives in BoardCoordinates.cs; this class adds the boardOrigin transform
 
 using System;
 using System.Collections.Generic;
@@ -49,10 +50,20 @@ public class BlockBoardSpawner : MonoBehaviour
     int RowCount { get { return receiver != null && receiver.Rows > 0 ? receiver.Rows : 6; } }
     int ColCount { get { return receiver != null && receiver.Cols > 0 ? receiver.Cols : 4; } }
 
-    /// <summary>Cell center in boardOrigin space.</summary>
+    /// <summary>Rows / columns in use (from the board once it said hello, else 6 x 4).</summary>
+    public int Rows { get { return RowCount; } }
+    public int Cols { get { return ColCount; } }
+
+    /// <summary>The transform that defines board space (boardOrigin, or this transform).</summary>
+    public Transform BoardSpace { get { return Origin; } }
+
+    /// <summary>Rotation that lines an object up with the board (+Z toward R6, +X toward C4).</summary>
+    public Quaternion BoardRotation { get { return Origin.rotation; } }
+
+    /// <summary>Cell center in boardOrigin space, lifted by heightOffset.</summary>
     public Vector3 CellToLocal(int row, int col)
     {
-        return new Vector3((col + 0.5f) * cellSize, heightOffset, (row + 0.5f) * cellSize);
+        return BoardCoordinates.CellCenterLocal(row, col, cellSize, heightOffset);
     }
 
     /// <summary>Cell center in world space.</summary>
@@ -61,16 +72,31 @@ public class BlockBoardSpawner : MonoBehaviour
         return Origin.TransformPoint(CellToLocal(row, col));
     }
 
+    /// <summary>Cell center in world space from a printed label such as "R1C3". False if the label is not on the board.</summary>
+    public bool TryLabelToWorld(string label, out Vector3 world)
+    {
+        int row, col;
+        world = Vector3.zero;
+        if (!BoardCoordinates.TryParseLabel(label, out row, out col) || !BoardCoordinates.IsInside(row, col, RowCount, ColCount))
+            return false;
+        world = CellToWorld(row, col);
+        return true;
+    }
+
     /// <summary>
     /// World position → board cell (for clicks, raycasts, snapping).
-    /// Returns false if the point is outside the board.
+    /// Returns false if the point is outside the board. Height above the board is ignored.
     /// </summary>
     public bool TryWorldToCell(Vector3 world, out int row, out int col)
     {
-        Vector3 local = Origin.InverseTransformPoint(world);
-        col = Mathf.FloorToInt(local.x / cellSize);
-        row = Mathf.FloorToInt(local.z / cellSize);
-        return row >= 0 && row < RowCount && col >= 0 && col < ColCount;
+        return BoardCoordinates.TryLocalToCell(Origin.InverseTransformPoint(world), cellSize, RowCount, ColCount, out row, out col);
+    }
+
+    /// <summary>World position → nearest cell on the board (clamped to the edge); returns that cell's center in world space.</summary>
+    public Vector3 SnapToNearestCell(Vector3 world, out int row, out int col)
+    {
+        BoardCoordinates.NearestCell(Origin.InverseTransformPoint(world), cellSize, RowCount, ColCount, out row, out col);
+        return CellToWorld(row, col);
     }
 
     /// <summary>The object spawned on that cell, or null.</summary>

@@ -147,7 +147,7 @@ public class BlockBoardReceiver : MonoBehaviour
     /// <summary>(row, col) → board label such as "R1C1".</summary>
     public static string CellName(int row, int col)
     {
-        return "R" + (row + 1) + "C" + (col + 1);
+        return BoardCoordinates.CellLabel(row, col);
     }
 
     /// <summary>Feed one JSON message as if it came from the board (used by BlockBoardReplay).</summary>
