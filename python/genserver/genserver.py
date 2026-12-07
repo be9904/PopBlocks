@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""PopBlocks generation server: Unity -> HTTP -> AI models -> object files -> Unity.
+
+  python genserver.py                    # http://127.0.0.1:8765, main mode "claude" (Claude API)
+  python genserver.py --mock             # every request uses the mock generator (no key, no GPU)
+  python genserver.py --host 0.0.0.0     # reachable from a headset / other PC on the same network
+  python genserver.py --gpu 0            # on the GPU machine: also enables "flux_trellis"
+
+Claude API key: set the ANTHROPIC_API_KEY environment variable (or --api-key-file key.txt).
+Standard library only (Python 3.8+). See docs/PIPELINE.md for the protocol.
+
+Endpoints (JSON):
+  GET  /health          server info and which modes work on this machine
+  POST /jobs            start a generation job          -> {"job_id": "j0001", ...}
+  GET  /jobs/<id>       job status + one entry per object (poll this about once a second)
+  GET  /jobs            the 20 most recent jobs
+  GET  /files/<name>    a generated file (.json shape program, .glb mesh, .png image)
+"""
+import argparse
+import itertools
+import json
+import os
+import queue
+import re
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pipeline
+from claude_api import DEFAULT_MODEL, ClaudeClient
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONTENT_TYPES = {".json": "application/json", ".glb": "model/gltf-binary", ".png": "image/png",
+                 ".obj": "text/plain", ".mtl": "text/plain", ".log": "text/plain"}
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------------------- jobs
+
+class Job:
+    def __init__(self, job_id, req, types):
+        self.id, self.req, self.types = job_id, req, types
+        self.lock = threading.Lock()
+        self.status, self.message, self.error = "queued", "waiting for the worker", None
+        self.title, self.env = None, None
+        self.created, self.started, self.finished = time.time(), None, None
+        self.usage = None
+        self.objects = {t["id"]: {"id": t["id"], "role": t.get("role") or "", "cells": [pipeline.cell_name(*rc) for rc in t["cells"]],
+                                  "status": "pending", "kind": None, "label": "", "prompt": "", "files": {},
+                                  "stage": None, "error": None, "warnings": [], "seconds": None, "cached": False}
+                        for t in types}
+
+    def obj(self, tid):
+        with self.lock:
+            return dict(self.objects[tid])
+
+    def update_obj(self, tid, **kw):
+        with self.lock:
+            o = self.objects[tid]
+            files = kw.pop("files", None)
+            if files:
+                o["files"] = {**o["files"], **files}
+            o.update(kw)
+        if kw.get("status") in ("done", "error"):
+            log(f"[{self.id}] {tid}: {kw['status']}" + (f" ({kw.get('error')})" if kw.get("error") else
+                                                       f" {o.get('label', '')}" + (" [cache]" if o.get("cached") else "")))
+
+    def set_message(self, msg):
+        with self.lock:
+            self.message = msg
+        log(f"[{self.id}] {msg}")
+
+    def set_scene(self, plan):
+        with self.lock:
+            self.title = plan.get("title")
+            self.env = plan.get("env")
+
+    def to_dict(self, base_url=""):
+        with self.lock:
+            objs = []
+            for t in self.types:
+                o = dict(self.objects[t["id"]])
+                o["urls"] = {k: base_url + "/files/" + v for k, v in o["files"].items()}
+                objs.append(o)
+            done = sum(o["status"] in ("done", "error") for o in objs)
+            end = self.finished or time.time()
+            return {"job_id": self.id, "status": self.status, "mode": self.req["mode"], "prompt": self.req["prompt"],
+                    "title": self.title, "env": self.env, "message": self.message, "error": self.error,
+                    "progress": {"done": done, "total": len(objs)}, "objects": objs, "usage": self.usage,
+                    "elapsed_s": round(end - (self.started or self.created), 1) if self.started else 0.0}
+
+
+class Server:
+    """Shared state: config, cache, job list and the single worker thread."""
+
+    def __init__(self, a):
+        self.a = a
+        self.out_dir = os.path.abspath(a.out)
+        self.files_dir = os.path.join(self.out_dir, "files")
+        self.plans_dir = os.path.join(self.out_dir, "plans")
+        self.logs_dir = os.path.join(self.out_dir, "logs")
+        for d in (self.files_dir, self.plans_dir, self.logs_dir):
+            os.makedirs(d, exist_ok=True)
+        self.blockstage_dir = os.path.abspath(a.blockstage)
+        models = os.path.join(self.blockstage_dir, "models")
+        self.trellis_python = a.trellis_python or os.path.join(models, ".venv", "bin", "python")
+        self.trellis_script = a.trellis_script or os.path.join(models, "run_trellis.py")
+        self.flux_script = a.flux_script or os.path.join(HERE, "flux_image.py")
+        self.gpu = a.gpu
+        self.parallel = a.parallel
+        self.mock_delay = a.mock_delay
+        self.client = ClaudeClient(backend=a.claude_backend, model=a.model, effort=a.effort,
+                                   api_key=self._read_key(a.api_key_file), api_base=a.api_base,
+                                   max_tokens=a.max_tokens, cwd=self.blockstage_dir, log=log)
+        self.gen = self.shapes = None
+        self.jobs, self.order = {}, []
+        self.jobs_lock = threading.Lock()
+        self.counter = itertools.count(1)
+        self.queue = queue.Queue()
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    @staticmethod
+    def _read_key(path):
+        if not path:
+            return None
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+
+    # -------- cache / files
+    def cache_get(self, key):
+        meta = self.load_json(os.path.join(self.files_dir, key + ".meta.json"))
+        if meta and all(os.path.isfile(os.path.join(self.files_dir, f)) for f in meta.get("files", {}).values()):
+            return meta
+        return None
+
+    def cache_put(self, key, meta):
+        self.save_json(os.path.join(self.files_dir, key + ".meta.json"), meta)
+
+    @staticmethod
+    def load_json(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def save_json(path, data):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+
+    def style_of(self, job_id):
+        """Plan of an earlier job (title, env, palette, objects) to keep a scene's style."""
+        if not job_id:
+            return None
+        job = self.jobs.get(job_id)
+        if job is None:
+            return None
+        return self.load_json(os.path.join(self.plans_dir, pipeline.plan_key(job.req["prompt"], job.req) + ".json"))
+
+    # -------- modes
+    def modes(self):
+        ok, why = self.client.available()
+        gpu_ok = bool(self.gpu) and os.path.isfile(self.trellis_python)
+        gpu_why = ("GPU " + self.gpu) if gpu_ok else ("start with --gpu 0 on the GPU machine" if not self.gpu
+                                                       else f"TRELLIS venv not found: {self.trellis_python}")
+        return {"claude": {"ok": ok, "info": why},
+                "flux_trellis": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
+                "mock": {"ok": True, "info": "fake shape programs, no AI"},
+                "mock_glb": {"ok": True, "info": "fake GLB files, no AI"}}
+
+    # -------- jobs
+    def submit(self, body):
+        req = normalise_request(body, self.a)
+        types = derive_types(req)
+        if not types:
+            raise ValueError("nothing to generate: no block types in 'types' or 'blocks'")
+        job_id = "j%04d" % next(self.counter)
+        job = Job(job_id, req, types)
+        with self.jobs_lock:
+            self.jobs[job_id] = job
+            self.order.append(job_id)
+        self.queue.put(job)
+        log(f"[{job_id}] queued: mode={req['mode']} prompt={req['prompt']!r} types={[t['id'] for t in types]}")
+        return job
+
+    def _worker(self):
+        while True:
+            job = self.queue.get()
+            job.status, job.started = "running", time.time()
+            before = dict(self.client.usage)
+            try:
+                pipeline.run_job(self, job)
+                failed = [o for o in job.objects.values() if o["status"] == "error"]
+                job.status = "error" if failed and len(failed) == len(job.objects) else "done"
+                if job.status == "error":
+                    job.error = failed[0]["error"]
+                job.set_message("finished" if job.status == "done" else "failed")
+            except Exception as e:
+                traceback.print_exc()
+                job.status, job.error = "error", f"{type(e).__name__}: {e}"
+                for o in job.objects.values():
+                    if o["status"] not in ("done", "error"):
+                        o["status"], o["error"] = "error", job.error
+                job.set_message("failed: " + job.error)
+            job.usage = {k: self.client.usage[k] - before.get(k, 0) for k in self.client.usage}
+            job.finished = time.time()
+
+
+def normalise_request(body, a):
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("'prompt' is required")
+    mode = "mock" if a.mock and body.get("mode") != "mock_glb" else (body.get("mode") or a.default_mode)
+    if mode not in pipeline.MODES:
+        raise ValueError(f"unknown mode {mode!r}; use one of {', '.join(pipeline.MODES)}")
+    req = {"prompt": prompt, "mode": mode,
+           "rows": int(body.get("rows") or 6), "cols": int(body.get("cols") or 4),
+           "cell_size": float(body.get("cell_size") or 0.6), "max_height": float(body.get("max_height") or 1.8),
+           "blocks": [], "types": body.get("types") or [], "model": body.get("model") or None,
+           "seed": int(body.get("seed") or 0), "no_cache": bool(body.get("no_cache")),
+           "style_of": body.get("style_of") or None}
+    for b in body.get("blocks") or []:
+        bid = str(b.get("id") or "")
+        if bid and bid != "?":
+            req["blocks"].append({"row": int(b["row"]), "col": int(b["col"]), "id": bid})
+    if not (0.05 <= req["cell_size"] <= 10 and 0.05 <= req["max_height"] <= 20):
+        raise ValueError("cell_size / max_height out of range")
+    return req
+
+
+def derive_types(req):
+    """One entry per block type: from 'types' if given, else the distinct ids on the board."""
+    cells = {}
+    for b in req["blocks"]:
+        cells.setdefault(b["id"], []).append((b["row"], b["col"]))
+    out, seen = [], set()
+    src = req["types"] or [{"id": i} for i in cells]
+    for t in src:
+        tid = str(t.get("id") or "").strip()
+        if not tid or tid == "?" or tid in seen or not re.match(r"^[A-Za-z0-9_.\-]{1,32}$", tid):
+            continue
+        seen.add(tid)
+        out.append({"id": tid, "role": str(t.get("role") or "").strip(), "prompt": str(t.get("prompt") or "").strip(),
+                    "cells": sorted(cells.get(tid, []))})
+    return out
+
+
+# ---------------------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PopBlocksGen/1"
+    srv = None  # set in main
+
+    def log_message(self, fmt, *args):  # quieter than the default; polling would flood the log
+        if self.srv.a.verbose:
+            log("http", fmt % args)
+
+    def _send(self, code, data, ctype="application/json"):
+        body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith(("application/json", "text/")) else ""))
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _base(self):
+        host = self.headers.get("Host") or f"127.0.0.1:{self.srv.a.port}"
+        return "http://" + host
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        s = self.srv
+        if path in ("/", "/health"):
+            return self._send(200, {"ok": True, "server": "PopBlocks genserver", "protocol": 1,
+                                    "default_mode": "mock" if s.a.mock else s.a.default_mode,
+                                    "modes": s.modes(), "model": s.client.model,
+                                    "claude_backend": s.client.backend, "queue": s.queue.qsize()})
+        if path == "/jobs":
+            with s.jobs_lock:
+                ids = s.order[-20:][::-1]
+            return self._send(200, {"jobs": [s.jobs[i].to_dict(self._base()) for i in ids]})
+        m = re.match(r"^/jobs/(j\d+)$", path)
+        if m:
+            job = s.jobs.get(m.group(1))
+            return self._send(200, job.to_dict(self._base())) if job else self._send(404, {"error": "no such job"})
+        m = re.match(r"^/files/([A-Za-z0-9_.\-]+)$", path)
+        if m and ".." not in m.group(1):
+            fp = os.path.join(s.files_dir, m.group(1))
+            if os.path.isfile(fp):
+                with open(fp, "rb") as f:
+                    return self._send(200, f.read(), CONTENT_TYPES.get(os.path.splitext(fp)[1], "application/octet-stream"))
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path.split("?", 1)[0] != "/jobs":
+            return self._send(404, {"error": "not found"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            job = self.srv.submit(body)
+            return self._send(200, job.to_dict(self._base()))
+        except (ValueError, KeyError, TypeError) as e:
+            return self._send(400, {"error": str(e)})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = reachable from other devices on the network")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where files, plans and logs go")
+    ap.add_argument("--default-mode", default="claude", choices=pipeline.MODES)
+    ap.add_argument("--mock", action="store_true", help="answer every request with the mock generator")
+    ap.add_argument("--claude-backend", default="api", choices=("api", "cli"),
+                    help="api = Claude API with ANTHROPIC_API_KEY (default); cli = logged-in `claude` command")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Claude model (default {DEFAULT_MODEL})")
+    ap.add_argument("--effort", default="medium", help="low / medium / high ('' = model default)")
+    ap.add_argument("--max-tokens", type=int, default=16000)
+    ap.add_argument("--api-key-file", default=None, help="file with the API key (instead of ANTHROPIC_API_KEY)")
+    ap.add_argument("--api-base", default="https://api.anthropic.com")
+    ap.add_argument("--parallel", type=int, default=4, help="objects modelled at the same time (Claude calls)")
+    ap.add_argument("--blockstage", default=os.path.join(HERE, "..", "blockstage"))
+    ap.add_argument("--gpu", default=os.environ.get("CUDA_VISIBLE_DEVICES", ""), help="GPU index for flux_trellis")
+    ap.add_argument("--trellis-python", default=None, help="default: blockstage/models/.venv/bin/python")
+    ap.add_argument("--trellis-script", default=None, help="default: blockstage/models/run_trellis.py")
+    ap.add_argument("--flux-script", default=None, help="default: genserver/flux_image.py")
+    ap.add_argument("--mock-delay", type=float, default=1.0, help="seconds per mock object (to see progress)")
+    ap.add_argument("--verbose", action="store_true")
+    a = ap.parse_args()
+
+    srv = Server(a)
+    Handler.srv = srv
+    httpd = ThreadingHTTPServer((a.host, a.port), Handler)
+    httpd.daemon_threads = True
+    log(f"PopBlocks genserver on http://{a.host}:{a.port}   (out: {srv.out_dir})")
+    for name, m in srv.modes().items():
+        log(f"  mode {name:<13} {'OK ' if m['ok'] else 'off'}  {m['info']}")
+    if a.mock:
+        log("  --mock: every request is answered by the mock generator")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        log("bye")
+
+
+if __name__ == "__main__":
+    main()

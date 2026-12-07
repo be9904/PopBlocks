@@ -1,0 +1,503 @@
+// GenerationClient.cs
+// Unity side of the AI generation pipeline (see docs/PIPELINE.md).
+//
+//   prompt (BlockBoardReceiver.PromptReceived, the debug panel, or your own UI calling Generate)
+//     -> POST /jobs to python/genserver/genserver.py  (prompt + current board + block roles)
+//     -> poll GET /jobs/<id> about once a second
+//     -> each finished object: download the shape program (.json) or mesh (.glb)
+//     -> build a hidden template GameObject per block TYPE (e.g. "R1k")
+//     -> BlockBoardSpawner.SetGeneratedPrefab(id, template): every cell with that block shows it,
+//        and blocks placed or moved later use it too (no new generation needed).
+//
+// A block type placed after the prompt that has no object yet is generated automatically in the
+// same style (generateNewTypes). Only one job runs at a time; a new prompt replaces the old one.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Text;
+using UnityEngine;
+using UnityEngine.Networking;
+
+public class GenerationClient : MonoBehaviour
+{
+    public enum Mode { claude, flux_trellis, mock, mock_glb }
+
+    [Serializable]
+    public class BlockRole
+    {
+        public string id;     // block type from the firmware, e.g. "R1k"
+        public string role;   // what it stands for, e.g. "house" (a hint for the AI; may be empty)
+        public BlockRole(string id, string role) { this.id = id; this.role = role; }
+    }
+
+    [Serializable]
+    public class ObjectInfo
+    {
+        public string id, role, status, stage, kind, label, error;
+        public bool cached;
+    }
+
+    [Header("Server (python/genserver/genserver.py)")]
+    [Tooltip("http://127.0.0.1:8765 when the server runs on this PC. From a headset: the PC's LAN IP")]
+    public string serverUrl = "http://127.0.0.1:8765";
+    [Tooltip("claude = Claude API shape programs (main). flux_trellis = FLUX + TRELLIS meshes (GPU). mock / mock_glb = fake objects for testing")]
+    public Mode mode = Mode.claude;
+    [Tooltip("Optional Claude model id, e.g. claude-opus-5-5. Empty = the server's default")]
+    public string claudeModel = "";
+
+    [Header("Board")]
+    public BlockBoardReceiver receiver;
+    public BlockBoardSpawner spawner;
+    [Tooltip("Cell size sent to the AI (m). 0 = use the spawner's cellSize")]
+    public float cellSizeOverride = 0f;
+    [Tooltip("Tallest object the AI may make (m)")]
+    public float maxHeight = 1.8f;
+
+    [Header("When to generate")]
+    [Tooltip("Generate when a prompt arrives from the receiver (board, replay file or UI)")]
+    public bool generateOnPrompt = true;
+    [Tooltip("After a prompt, a newly placed block type without an object is generated in the same style")]
+    public bool generateNewTypes = true;
+    [Tooltip("Also generate the types in 'roles' that are not on the board yet")]
+    public bool includeAllRoles = false;
+    [Tooltip("What each block type stands for. Placeholder table from docs/SCENARIOS.md; change freely")]
+    public List<BlockRole> roles = new List<BlockRole>
+    {
+        new BlockRole("R1k", "house"), new BlockRole("R2k2", "tree"), new BlockRole("R3k3", "lamp"),
+        new BlockRole("R4k7", "bookshelf"), new BlockRole("R10k", "character"), new BlockRole("R22k", "path"),
+        new BlockRole("R47k", "water"), new BlockRole("R100k", "rock"),
+    };
+
+    [Header("Looks")]
+    [Tooltip("Template materials for shape programs (URP Lit). Empty = created from the URP Lit shader")]
+    public Material matteMaterial;
+    public Material metalMaterial;
+    [Tooltip("Should be a Transparent URP Lit material")]
+    public Material glassMaterial;
+    public Material emitMaterial;
+    [Tooltip("Turn GLB meshes about Y before fitting. glTF assets face +Z; 180 makes them face the person")]
+    public float glbYawDegrees = 180f;
+    [Tooltip("Part of the cell footprint a GLB mesh may use")]
+    [Range(0.3f, 1f)] public float glbFill = 0.9f;
+    [Tooltip("Optional: gets the floor colour of the generated scene")]
+    public Renderer floorRenderer;
+
+    [Header("Timing")]
+    public float pollInterval = 1f;
+    public int requestTimeoutSeconds = 15;
+
+    // ------------------------------------------------------------ events and state
+
+    /// <summary>A job was sent. Argument: the prompt.</summary>
+    public event Action<string> Started;
+    /// <summary>An object is ready: block type id and its template (the spawner already uses it).</summary>
+    public event Action<string, GameObject> ObjectReady;
+    /// <summary>The job finished (some objects may have failed, see Objects).</summary>
+    public event Action<string> Finished;
+    /// <summary>The job could not run (server down, bad request, no API key ...).</summary>
+    public event Action<string> Failed;
+
+    public string Status { get; private set; }
+    public bool IsBusy { get { return running != null; } }
+    public string CurrentPrompt { get; private set; }
+    public string Title { get; private set; }
+    public Color? FloorColor { get; private set; }
+    public Color? WallColor { get; private set; }
+    public string LastJobId { get; private set; }
+    public List<ObjectInfo> Objects { get { return objects; } }
+
+    readonly Dictionary<string, GameObject> templates = new Dictionary<string, GameObject>();
+    readonly Dictionary<string, string> templatePrompt = new Dictionary<string, string>();
+    readonly HashSet<string> waitingTypes = new HashSet<string>();
+    readonly List<ObjectInfo> objects = new List<ObjectInfo>();
+    ShapeMaterials materials;
+    Transform templateRoot;
+    Coroutine running;
+    int generation;
+    string styleJobId;
+
+    /// <summary>Template of a block type, or null.</summary>
+    public GameObject GetTemplate(string id)
+    {
+        GameObject g;
+        return templates.TryGetValue(id, out g) ? g : null;
+    }
+
+    float CellSize
+    {
+        get
+        {
+            if (cellSizeOverride > 0f) return cellSizeOverride;
+            return spawner != null && spawner.cellSize > 0f ? spawner.cellSize : 0.6f;
+        }
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    void Awake()
+    {
+        Status = "idle";
+        materials = new ShapeMaterials { matte = matteMaterial, metal = metalMaterial, glass = glassMaterial, emit = emitMaterial };
+        var holder = new GameObject("GeneratedTemplates");
+        holder.transform.SetParent(transform, false);
+        holder.SetActive(false);   // templates stay hidden; the spawner shows copies on the cells
+        templateRoot = holder.transform;
+    }
+
+    void OnEnable()
+    {
+#if UNITY_2023_1_OR_NEWER
+        if (receiver == null) receiver = FindFirstObjectByType<BlockBoardReceiver>();
+        if (spawner == null) spawner = FindFirstObjectByType<BlockBoardSpawner>();
+#else
+        if (receiver == null) receiver = FindObjectOfType<BlockBoardReceiver>();
+        if (spawner == null) spawner = FindObjectOfType<BlockBoardSpawner>();
+#endif
+        if (receiver != null)
+        {
+            receiver.PromptReceived += OnPrompt;
+            receiver.BlockPlaced += OnPlaced;
+        }
+    }
+
+    void OnDisable()
+    {
+        if (receiver != null)
+        {
+            receiver.PromptReceived -= OnPrompt;
+            receiver.BlockPlaced -= OnPlaced;
+        }
+    }
+
+    void OnDestroy()
+    {
+        if (materials != null) materials.Clear();
+    }
+
+    void OnPrompt(string text)
+    {
+        if (generateOnPrompt && !string.IsNullOrEmpty(text)) Generate(text);
+    }
+
+    void OnPlaced(BlockEvent e)
+    {
+        if (!generateNewTypes || string.IsNullOrEmpty(CurrentPrompt) || e.id == "?" || string.IsNullOrEmpty(e.id)) return;
+        string p;
+        if (templatePrompt.TryGetValue(e.id, out p) && p == CurrentPrompt) return;   // already has this style
+        if (IsPending(e.id)) return;
+        waitingTypes.Add(e.id);
+        if (running == null) StartFollowUp();
+    }
+
+    bool IsPending(string id)
+    {
+        foreach (var o in objects)
+            if (o.id == id && (o.status == "pending" || o.status == "running")) return true;
+        return waitingTypes.Contains(id);
+    }
+
+    // ------------------------------------------------------------ public API
+
+    /// <summary>Generate objects for every block type on the board (plus 'roles' if includeAllRoles).</summary>
+    public void Generate(string prompt)
+    {
+        if (string.IsNullOrEmpty(prompt)) return;
+        CurrentPrompt = prompt.Trim();
+        styleJobId = null;
+        waitingTypes.Clear();
+        var ids = new List<string>();
+        foreach (var e in BoardBlocks()) if (!ids.Contains(e.id)) ids.Add(e.id);
+        if (includeAllRoles || ids.Count == 0)
+            foreach (var r in roles) if (r != null && !string.IsNullOrEmpty(r.id) && !ids.Contains(r.id)) ids.Add(r.id);
+        StartJob(ids, false);
+    }
+
+    /// <summary>Generate the given block types in the style of the current prompt.</summary>
+    public void GenerateTypes(IEnumerable<string> ids)
+    {
+        foreach (var id in ids) if (!string.IsNullOrEmpty(id) && id != "?") waitingTypes.Add(id);
+        if (running == null) StartFollowUp();
+    }
+
+    /// <summary>Remove all generated objects; the spawner goes back to its prefabs / cubes.</summary>
+    public void ClearGenerated()
+    {
+        CancelRunning();
+        if (spawner != null) spawner.ClearGeneratedPrefabs();
+        foreach (var g in templates.Values) if (g != null) Destroy(g);
+        templates.Clear();
+        templatePrompt.Clear();
+        objects.Clear();
+        waitingTypes.Clear();
+        CurrentPrompt = null;
+        Title = null;
+        Status = "idle";
+    }
+
+    // ------------------------------------------------------------ jobs
+
+    void StartFollowUp()
+    {
+        if (string.IsNullOrEmpty(CurrentPrompt) || waitingTypes.Count == 0) return;
+        var ids = new List<string>(waitingTypes);
+        waitingTypes.Clear();
+        StartJob(ids, true);
+    }
+
+    void CancelRunning()
+    {
+        generation++;
+        if (running != null) StopCoroutine(running);
+        running = null;
+    }
+
+    void StartJob(List<string> ids, bool followUp)
+    {
+        if (ids.Count == 0) { Status = "nothing to generate (no blocks on the board)"; return; }
+        CancelRunning();
+        if (!followUp) objects.Clear();
+        objects.RemoveAll(o => ids.Contains(o.id));
+        foreach (var id in ids) objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending" });
+        running = StartCoroutine(RunJob(BuildRequest(ids, followUp), generation));
+    }
+
+    string RoleOf(string id)
+    {
+        foreach (var r in roles) if (r != null && r.id == id) return r.role ?? "";
+        return "";
+    }
+
+    List<BlockEvent> BoardBlocks()
+    {
+        var list = new List<BlockEvent>();
+        if (receiver == null) return list;
+        foreach (var e in receiver.GetAllBlocks())
+            if (!string.IsNullOrEmpty(e.id) && e.id != "?") list.Add(e);
+        return list;
+    }
+
+    string BuildRequest(List<string> ids, bool followUp)
+    {
+        var blocks = new List<object>();
+        foreach (var e in BoardBlocks())
+            blocks.Add(new Dictionary<string, object> { { "row", e.row }, { "col", e.col }, { "id", e.id } });
+        var types = new List<object>();
+        foreach (var id in ids) types.Add(new Dictionary<string, object> { { "id", id }, { "role", RoleOf(id) } });
+        var body = new Dictionary<string, object>
+        {
+            { "prompt", CurrentPrompt }, { "mode", mode.ToString() },
+            { "rows", receiver != null && receiver.Rows > 0 ? receiver.Rows : 6 },
+            { "cols", receiver != null && receiver.Cols > 0 ? receiver.Cols : 4 },
+            { "cell_size", CellSize }, { "max_height", maxHeight },
+            { "blocks", blocks }, { "types", types },
+        };
+        if (!string.IsNullOrEmpty(claudeModel)) body["model"] = claudeModel;
+        if (followUp && !string.IsNullOrEmpty(styleJobId)) body["style_of"] = styleJobId;
+        return PopJson.Serialize(body);
+    }
+
+    IEnumerator RunJob(string requestJson, int gen)
+    {
+        string prompt = CurrentPrompt;
+        Status = "sending request";
+        if (Started != null) Started(prompt);
+        string baseUrl = serverUrl.TrimEnd('/');
+
+        string jobId = null;
+        using (var req = new UnityWebRequest(baseUrl + "/jobs", "POST"))
+        {
+            req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(requestJson));
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            req.timeout = requestTimeoutSeconds;
+            yield return req.SendWebRequest();
+            if (gen != generation) yield break;
+            if (req.result == UnityWebRequest.Result.ProtocolError)
+            {
+                Fail("server refused the request (" + req.responseCode + "): " + ServerError(req), gen);
+                yield break;
+            }
+            if (req.result != UnityWebRequest.Result.Success)
+            {
+                Fail("server not reachable at " + baseUrl + " (" + req.error + "). Is genserver.py running?", gen);
+                yield break;
+            }
+            jobId = PopJson.Str(PopJson.Parse(req.downloadHandler.text), "job_id");
+        }
+        LastJobId = jobId;
+        if (styleJobId == null) styleJobId = jobId;
+        var handled = new HashSet<string>();
+
+        while (true)
+        {
+            object job = null;
+            using (var req = UnityWebRequest.Get(baseUrl + "/jobs/" + jobId))
+            {
+                req.timeout = requestTimeoutSeconds;
+                yield return req.SendWebRequest();
+                if (gen != generation) yield break;
+                if (req.result == UnityWebRequest.Result.Success)
+                {
+                    try { job = PopJson.Parse(req.downloadHandler.text); }
+                    catch (Exception e) { Debug.LogWarning("[Generation] bad job JSON: " + e.Message); }
+                }
+                else Debug.LogWarning("[Generation] poll failed: " + req.error);
+            }
+            if (job != null)
+            {
+                ApplyScene(job);
+                Status = PopJson.Str(job, "message", "");
+                foreach (object o in PopJson.List(job, "objects") ?? new List<object>())
+                {
+                    var info = UpdateInfo(o);
+                    if (info == null || info.status != "done" || handled.Contains(info.id)) continue;
+                    handled.Add(info.id);
+                    yield return LoadObject(o, info, prompt, gen);
+                    if (gen != generation) yield break;
+                }
+                string st = PopJson.Str(job, "status");
+                if (st == "done" || st == "error")
+                {
+                    Status = st == "done" ? "done: " + (Title ?? prompt) : "failed: " + PopJson.Str(job, "error", "");
+                    if (st == "error" && Failed != null) Failed(PopJson.Str(job, "error", "job failed"));
+                    if (Finished != null) Finished(jobId);
+                    break;
+                }
+            }
+            yield return new WaitForSeconds(pollInterval);
+            if (gen != generation) yield break;
+        }
+        running = null;
+        if (waitingTypes.Count > 0) StartFollowUp();   // types placed while this job was running
+    }
+
+    ObjectInfo UpdateInfo(object o)
+    {
+        string id = PopJson.Str(o, "id");
+        ObjectInfo info = objects.Find(x => x.id == id);
+        if (info == null) return null;
+        if (info.status != "loaded" && info.status != "failed") info.status = PopJson.Str(o, "status", info.status);
+        info.stage = PopJson.Str(o, "stage");
+        info.kind = PopJson.Str(o, "kind");
+        info.label = PopJson.Str(o, "label", info.label);
+        info.cached = PopJson.Num(o, "cached") > 0;
+        if (PopJson.Has(o, "error")) info.error = PopJson.Str(o, "error");
+        return info;
+    }
+
+    void ApplyScene(object job)
+    {
+        string title = PopJson.Str(job, "title");
+        if (!string.IsNullOrEmpty(title)) Title = title;
+        var env = PopJson.Obj(job, "env");
+        if (env == null) return;
+        if (PopJson.Has(env, "floor")) FloorColor = ShapeProgramBuilder.ParseColor(PopJson.Str(env, "floor"));
+        if (PopJson.Has(env, "wall")) WallColor = ShapeProgramBuilder.ParseColor(PopJson.Str(env, "wall"));
+        if (floorRenderer != null && FloorColor.HasValue)
+        {
+            var m = floorRenderer.material;   // instance, so the shared asset is not changed
+            if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", FloorColor.Value);
+            else m.color = FloorColor.Value;
+        }
+    }
+
+    IEnumerator LoadObject(object o, ObjectInfo info, string prompt, int gen)
+    {
+        var urls = PopJson.Obj(o, "urls");
+        string kind = PopJson.Str(o, "kind");
+        string name = "Gen_" + info.id + "_" + (info.label ?? "");
+        GameObject template = null;
+        string error = null;
+
+        if (kind == "shape" && urls != null && PopJson.Has(urls, "json"))
+        {
+            string text = null;
+            yield return Download(PopJson.Str(urls, "json"), (bytes, err) =>
+            {
+                error = err;
+                if (bytes != null) text = Encoding.UTF8.GetString(bytes);
+            });
+            if (gen != generation) yield break;
+            if (text != null)
+            {
+                try
+                {
+                    var warnings = new List<string>();
+                    template = ShapeProgramBuilder.Build(text, name, materials.Get, warnings);
+                    template.transform.SetParent(templateRoot, false);
+                    foreach (var w in warnings) Debug.LogWarning("[Generation] " + info.id + ": " + w);
+                }
+                catch (Exception e) { error = "shape program could not be built: " + e.Message; }
+            }
+        }
+        else if (urls != null && PopJson.Has(urls, "glb") && !GlbObjectLoader.IsAvailable)
+        {
+            error = "this object is a GLB mesh: install glTFast (Package Manager > Add package by name > com.unity.cloud.gltfast)";
+        }
+        else if (urls != null && PopJson.Has(urls, "glb"))
+        {
+            byte[] data = null;
+            string url = PopJson.Str(urls, "glb");
+            yield return Download(url, (bytes, err) => { data = bytes; error = err; });
+            if (gen != generation) yield break;
+            if (data != null)
+            {
+                GameObject model = null;
+                yield return GlbObjectLoader.Load(data, url, templateRoot, (go, err) => { model = go; error = err; });
+                if (gen != generation) { if (model != null) Destroy(model); yield break; }
+                if (model != null)
+                    template = GlbObjectLoader.WrapAndFit(model, name, templateRoot, CellSize, maxHeight, glbFill, glbYawDegrees);
+            }
+        }
+        else error = "no file for kind '" + kind + "'";
+
+        if (template == null)
+        {
+            info.status = "failed";
+            info.error = error ?? "unknown error";
+            Debug.LogWarning("[Generation] " + info.id + " failed: " + info.error);
+            yield break;
+        }
+        GameObject old;
+        templates.TryGetValue(info.id, out old);
+        templates[info.id] = template;
+        templatePrompt[info.id] = prompt;
+        info.status = "loaded";
+        if (spawner != null) spawner.SetGeneratedPrefab(info.id, template);   // respawns that type's cells
+        if (old != null && old != template) Destroy(old);                     // after its copies are gone
+        if (ObjectReady != null) ObjectReady(info.id, template);
+    }
+
+    IEnumerator Download(string url, Action<byte[], string> done)
+    {
+        using (var req = UnityWebRequest.Get(url))
+        {
+            req.timeout = Math.Max(requestTimeoutSeconds, 60);
+            yield return req.SendWebRequest();
+            if (req.result != UnityWebRequest.Result.Success) done(null, "download failed: " + req.error + " (" + url + ")");
+            else done(req.downloadHandler.data, null);
+        }
+    }
+
+    void Fail(string message, int gen)
+    {
+        if (gen != generation) return;
+        Status = "failed: " + message;
+        foreach (var o in objects)
+            if (o.status == "pending" || o.status == "running") { o.status = "failed"; o.error = message; }
+        Debug.LogWarning("[Generation] " + message);
+        running = null;
+        if (Failed != null) Failed(message);
+    }
+
+    static string ServerError(UnityWebRequest req)
+    {
+        try
+        {
+            string text = req.downloadHandler != null ? req.downloadHandler.text : null;
+            return string.IsNullOrEmpty(text) ? "" : PopJson.Str(PopJson.Parse(text), "error", text);
+        }
+        catch (Exception) { return ""; }
+    }
+}

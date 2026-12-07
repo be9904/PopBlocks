@@ -8,10 +8,13 @@ ESP32 블럭 보드가 Wi-Fi로 PC에 블럭 위치를 보내고, Unity가 받�
 ```
 PopBlocks/                           저장소 맨 위가 Unity 프로젝트
 ├─ Assets/Scripts/BlockBoard/        Unity 스크립트 (receiver, spawner, area, replay)
+├─ Assets/Scripts/Generation/        AI 생성 클라이언트: 프롬프트 → 칸 위의 오브젝트
 ├─ Assets/BlockBoardScenarios/       보드 없이 시험하는 시나리오 파일
 ├─ python/tools/                     fake_board.py, udp_monitor.py, replay_board.py, bridge.py
+├─ python/genserver/                 AI 생성 서버 (Claude API, FLUX + TRELLIS), to_unity.py
+├─ python/blockstage/                서버가 가져다 쓰는 AI 모델 벤치마크 코드
 ├─ esp32/                            펌웨어 (Wi-Fi 버전, v3)
-├─ docs/                             PROTOCOL (영어, 한국어), SCENARIOS
+├─ docs/                             PROTOCOL (영어, 한국어), SCENARIOS, PIPELINE
 └─ README.md, README.ko.md
 ```
  Unity 스크립트와 PC 도구의 주석과 출력은 팀원을 위해 영어로 되어 있어요.
@@ -31,6 +34,10 @@ PopBlocks/                           저장소 맨 위가 Unity 프로젝트
 | `python/tools/udp_monitor.py` | PC | Unity 없이 Wi-Fi 메시지가 오는지 확인 |
 | `python/tools/fake_board.py` | PC | 보드 없이 Unity 개발용 가짜 보드 |
 | `python/tools/bridge.py` | PC | Wi-Fi가 안 될 때 USB 선으로 받아 Unity에 넘김 (예비용) |
+| `Assets/Scripts/Generation/*.cs` | Unity | 프롬프트와 보드 상태를 AI 서버에 보내고, 블럭 종류마다 오브젝트를 만들어 스포너에 넘김 |
+| `python/genserver/genserver.py` | PC / GPU 서버 | AI 생성 서버. 모드 `claude`(메인), `flux_trellis`, `mock`, `mock_glb` |
+| `python/genserver/to_unity.py` | PC | 생성된 오브젝트를 Unity에 넣을 `.obj`/`.mtl`, `.glb` 파일로 변환 |
+| `docs/PIPELINE.md` | 문서 | AI 파이프라인 설정, HTTP 형식, 좌표, 문제 해결 (영어) |
 | `docs/PROTOCOL.md`, `docs/PROTOCOL.ko.md` | 문서 | 메시지 형식, 좌표, 받는 규칙 (영어, 한국어) |
 | `README.md`, `README.ko.md` | 문서 | 이 안내 (영어, 한국어) |
 
@@ -100,3 +107,4 @@ python python/tools/udp_monitor.py --esp 192.168.0.23   # 안 되면 ESP32 주�
 - PC 시뮬레이션: 펌웨어(Wi-Fi 부분을 실제 UDP로 흉내 냄) → udp_monitor.py, 펌웨어 → Unity Receiver, fake_board.py → Unity Receiver 모두 이벤트가 맞게 오는 것을 확인했어요.
 - Unity Receiver: 빠진 이벤트를 state로 복구, 같은 메시지 두 번, 늦게 온 옛 메시지, ESP32 재시작을 시험했어요.
 - **아직 안 해 본 것:** 실제 ESP32로 Wi-Fi 펌웨어 컴파일과 실행, 실제 Unity 에디터에서 실행. Unity 스크립트는 가짜 UnityEngine으로 컴파일(C# 7.2)만 확인했어요.
+- AI 파이프라인: mock 모드, 가짜 Claude API, 가짜 FLUX/TRELLIS 스크립트로 시험했어요. 실제 Claude API, 실제 GPU, Unity 에디터에서는 아직 안 해 봤어요 (docs/PIPELINE.md).

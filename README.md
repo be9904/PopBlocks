@@ -8,10 +8,13 @@ Message format and coordinates: **docs/PROTOCOL.md**. Korean copies: `README.ko.
 ```
 PopBlocks/                           Unity project at the repository root
 ├─ Assets/Scripts/BlockBoard/        Unity scripts (receiver, spawner, area, replay)
+├─ Assets/Scripts/Generation/        AI generation client: prompt → objects on the cells
 ├─ Assets/BlockBoardScenarios/       scenario files for testing without the board
 ├─ python/tools/                     fake_board.py, udp_monitor.py, replay_board.py, bridge.py
+├─ python/genserver/                 AI generation server (Claude API, FLUX + TRELLIS), to_unity.py
+├─ python/blockstage/                AI model benchmark code the server builds on
 ├─ esp32/                            firmware (Junghoon)
-├─ docs/                             PROTOCOL (English + Korean), SCENARIOS
+├─ docs/                             PROTOCOL (English + Korean), SCENARIOS, PIPELINE
 └─ README.md, README.ko.md
 ```
 
@@ -20,7 +23,8 @@ PopBlocks/                           Unity project at the repository root
 | Part | Owner | Files |
 |---|---|---|
 | Board hardware, firmware, Wi-Fi setup | Junghoon | `esp32/` (comments in Korean), `python/tools/bridge.py` |
-| Unity virtual space, coordinates, placement | Unity teammate | `Assets/Scripts/BlockBoard/`, `docs/PROTOCOL.md`, `python/tools/fake_board.py` |
+| Unity virtual space, coordinates, placement | Unity teammate | `Assets/Scripts/BlockBoard/`, `Assets/Scripts/Generation/`, `docs/PROTOCOL.md`, `docs/PIPELINE.md`, `python/tools/fake_board.py` |
+| AI generation server, API key, GPU machine | Junghoon | `python/genserver/`, `python/blockstage/` |
 
 ## Files
 
@@ -37,7 +41,19 @@ PopBlocks/                           Unity project at the repository root
 | `python/tools/bridge.py` | PC | Fallback without Wi-Fi: USB cable → Unity |
 | `esp32/block_scanner_wifi/block_scanner_wifi.ino` | ESP32 | Block detection + Wi-Fi (UDP) sender |
 | `esp32/block_scanner_v3/block_scanner_v3.ino` | ESP32 | Earlier version without Wi-Fi (tested on the real board) |
+| `Assets/Scripts/Generation/GenerationClient.cs` | Unity | Sends the prompt + board to the AI server, builds one object per block type, hands it to the spawner (`SetGeneratedPrefab`) |
+| `Assets/Scripts/Generation/ShapeProgramBuilder.cs` | Unity | Shape program JSON (Claude output) → mesh, no package needed |
+| `Assets/Scripts/Generation/GlbObjectLoader.cs` | Unity | `.glb` meshes (TRELLIS) via the glTFast package, fitted to a cell |
+| `Assets/Scripts/Generation/GenerationDebugPanel.cs` | Unity | On-screen prompt box and status for testing |
+| `python/genserver/genserver.py` | PC / GPU machine | AI generation server. Modes: `claude` (main), `flux_trellis`, `mock`, `mock_glb` |
+| `python/genserver/to_unity.py` | PC | Generated objects → `.obj`/`.mtl` and `.glb` files for `Assets/` |
+| `python/genserver/test_client.py` | PC | Sends a request like Unity does, without Unity |
+| `docs/PIPELINE.md` | doc | AI pipeline: setup, HTTP protocol, coordinates, troubleshooting |
 | `docs/PROTOCOL.md` | doc | Messages, coordinates, receiver rules |
+
+## AI generation (prompt → objects)
+
+Start the server (`cd python/genserver`, `python genserver.py --mock` for fake objects, or `python genserver.py` with `ANTHROPIC_API_KEY` set), add `GenerationClient` + `GenerationDebugPanel` to `BoardArea`, press Play, and type a prompt or let a scenario's `prompt` line trigger it. Everything else: **docs/PIPELINE.md**.
 
 ## Life-size area (MR)
 
@@ -76,3 +92,4 @@ If nothing arrives: set the receiver's `Esp Address` to `127.0.0.1`, and allow t
 - Tested on a PC: firmware logic (Wi-Fi part simulated with real UDP sockets) → `udp_monitor.py`, firmware → Unity receiver, `fake_board.py` → Unity receiver. Lost, duplicated and late packets and an ESP32 restart were tested against the receiver, and `TryWorldToCell` was checked.
 - **Not tested yet:** the Wi-Fi firmware on the real ESP32, the scripts inside the Unity Editor (compiled only against stub Unity classes, C# 7.2), and the campus network.
 - The real cell size of the printed board has not been measured yet.
+- AI pipeline: tested with mock modes, a fake Claude API and fake FLUX/TRELLIS scripts; not yet with the real Claude API, a real GPU, or inside the Unity Editor (details in docs/PIPELINE.md).

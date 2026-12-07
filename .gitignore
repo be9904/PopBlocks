@@ -113,3 +113,9 @@ InitTestScene*.unity*
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+
+# AI generation server: generated files, logs, API key file
+python/genserver/out/
+python/genserver/api_key.txt
+__pycache__/
+*.pyc
