@@ -16,7 +16,7 @@
 #include <WiFiUdp.h>
 
 // ================================================================ 설정 (여기만 바꾸면 됨)
-#define USE_MUX 0         // 0: MUX 없이 점퍼로 연결한 칸 하나만 (R1C1로 표시), 1: MUX로 24칸
+#define USE_MUX 1         // 0: MUX 없이 점퍼로 연결한 칸 하나만 (R1C1로 표시), 1: MUX로 24칸
 #define USE_ADS1115 0     // 0: 노드를 GPIO34로 읽기, 1: ADS1115 A0로 읽기 (납땜 후)
 #define SERIAL_HUMAN 1    // 1: 시리얼 모니터에 보기 편한 출력, 0: 시리얼에도 JSON (USB 선 + bridge.py로 쓸 때)
 #define USE_WIFI 1        // 1: Wi-Fi로 보내기, 0: Wi-Fi 끄기
@@ -42,7 +42,7 @@ constexpr int ROWS = 6;   // R1~R6
 constexpr int COLS = 4;   // C1~C4
 
 const uint8_t COL_CH[COLS] = {0, 1, 2, 3};          // C1~C4 → 구동 MUX C0~C3
-const uint8_t ROW_CH[ROWS] = {0, 1, 2, 3, 4, 5};    // R1~R6 → 측정 MUX C0~C5
+const uint8_t ROW_CH[ROWS] = {5, 4, 3, 2, 1, 0};    // R1~R6 → 측정 MUX C5~C0 (행 선이 반대 순서로 꽂혀 있어서 뒤집음)
 
 const int DRIVE_S[4] = {16, 17, 18, 19};   // 구동 MUX S0~S3 (SIG = 3V3, 열 테이프)
 const int SENSE_S[4] = {32, 33, 25, 26};   // 측정 MUX S0~S3 (SIG = 노드, 행 테이프)
@@ -67,11 +67,11 @@ struct BlockType {
 // 블럭 종류 표. 새 블럭은 R1C1에 놓고 "? 모름" 줄의 mV를 한 줄 추가.
 // Wi-Fi를 켜면 ADC 값이 조금 흔들릴 수 있으니 처음에 한 번 확인.
 const BlockType BLOCKS[] = {
-  {"R1k",   2498},   // 계산값
-  {"R2k2",  2256},   // 계산값
   {"R3k3",  2101},   // 실측값
   {"R4k7",  1878},   // 계산값
+  {"R6k8",  1647},   // 계산값 (R1k 대신, 최종 8종)
   {"R10k",  1387},   // 실측값
+  {"R15k",  1113},   // 계산값 (R2k2 대신, 최종 8종)
   {"R22k",   873},   // 계산값
   {"R47k",   495},   // 계산값
   {"R100k",  259},   // 계산값

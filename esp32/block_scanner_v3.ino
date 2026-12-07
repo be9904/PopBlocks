@@ -26,7 +26,7 @@
 
 // ---------------- 설정 (여기만 바꾸면 됨) ----------------
 #define HUMAN_OUTPUT 1    // 1: 시리얼 모니터용 보기 편한 출력, 0: Unity(bridge.py)용 JSON
-#define USE_MUX 0         // 0: MUX 없이 손으로 연결한 칸 하나만 (R1C1로 표시), 1: MUX로 24칸
+#define USE_MUX 1         // 0: MUX 없이 손으로 연결한 칸 하나만 (R1C1로 표시), 1: MUX로 24칸
 #define USE_ADS1115 0     // 0: 노드를 GPIO34로 읽기, 1: ADS1115 A0로 읽기 (납땜 후)
 
 constexpr int ROWS = 6;   // R1~R6
@@ -34,7 +34,7 @@ constexpr int COLS = 4;   // C1~C4
 
 // 테이프가 MUX 몇 번 채널에 꽂혔는지. 시험에서 위치가 다르게 나오면 이 표만 고친다.
 const uint8_t COL_CH[COLS] = {0, 1, 2, 3};          // C1~C4 → 구동 MUX C0~C3
-const uint8_t ROW_CH[ROWS] = {0, 1, 2, 3, 4, 5};    // R1~R6 → 측정 MUX C0~C5
+const uint8_t ROW_CH[ROWS] = {5, 4, 3, 2, 1, 0};    // R1~R6 → 측정 MUX C5~C0 (행 선이 반대 순서로 꽂혀 있어서 뒤집음)
 
 const int DRIVE_S[4] = {16, 17, 18, 19};   // 구동 MUX S0~S3 (SIG = 3V3, 열 테이프)
 const int SENSE_S[4] = {32, 33, 25, 26};   // 측정 MUX S0~S3 (SIG = 노드, 행 테이프)
@@ -62,11 +62,11 @@ struct BlockType {
 };
 
 const BlockType BLOCKS[] = {
-  {"R1k",   2498},   // 계산값
-  {"R2k2",  2256},   // 계산값
   {"R3k3",  2101},   // 실측값 (새 블럭, 약 3.1kΩ로 계산됨. 색띠가 3kΩ면 이름만 "R3k"로)
   {"R4k7",  1878},   // 계산값
+  {"R6k8",  1647},   // 계산값 (R1k 대신, 최종 8종)
   {"R10k",  1387},   // 실측값
+  {"R15k",  1113},   // 계산값 (R2k2 대신, 최종 8종)
   {"R22k",   873},   // 계산값
   {"R47k",   495},   // 계산값
   {"R100k",  259},   // 계산값
