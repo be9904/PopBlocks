@@ -7,6 +7,7 @@ CLI backend (fallback): the logged-in `claude` command, like blockstage/gen.py (
 The key is read from the environment or a file and is never logged or sent anywhere except
 api.anthropic.com. HTTPS_PROXY / HTTP_PROXY are respected (urllib does that by itself).
 """
+import base64
 import json
 import os
 import re
@@ -65,24 +66,45 @@ class ClaudeClient:
         return True, f"claude CLI at {self.cli_path}"
 
     # ------------------------------------------------------------------ calls
-    def ask_json(self, prompt, max_tokens=None, model=None):
-        return extract_json(self.ask_text(prompt, max_tokens, model))
+    def ask_json(self, prompt, max_tokens=None, model=None, images=None):
+        return extract_json(self.ask_text(prompt, max_tokens, model, images))
 
-    def ask_text(self, prompt, max_tokens=None, model=None):
+    @property
+    def sees_images(self):
+        """Image input works with the API backend only."""
+        return self.backend == "api"
+
+    def ask_text(self, prompt, max_tokens=None, model=None, images=None):
+        """images: optional list of file paths (.jpg / .png) sent before the text (API backend only)."""
         ok, why = self.available()
         if not ok:
             raise ClaudeError(why)
         t0 = time.time()
         if self.backend == "api":
-            text = self._api(prompt, max_tokens or self.max_tokens, model or self.model)
+            text = self._api(prompt, max_tokens or self.max_tokens, model or self.model, images)
         else:
+            if images:
+                self.log("  (claude CLI backend: images are not sent, text only)")
             text = self._cli(prompt, model or (self.model if self.model != DEFAULT_MODEL else None))
         self.log(f"  (Claude call took {time.time() - t0:.0f} s)")
         return text
 
-    def _api(self, prompt, max_tokens, model):
+    @staticmethod
+    def _image_block(path):
+        ext = os.path.splitext(path)[1].lower()
+        media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}.get(ext)
+        if media is None:
+            raise ClaudeError(f"unsupported image type: {path}")
+        with open(path, "rb") as f:
+            data = base64.b64encode(f.read()).decode("ascii")
+        return {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}
+
+    def _api(self, prompt, max_tokens, model, images=None):
+        content = prompt
+        if images:
+            content = [self._image_block(p) for p in images] + [{"type": "text", "text": prompt}]
         body = {"model": model, "max_tokens": max_tokens,
-                "messages": [{"role": "user", "content": prompt}]}
+                "messages": [{"role": "user", "content": content}]}
         if self.effort:
             body["output_config"] = {"effort": self.effort}
         data = json.dumps(body).encode("utf-8")

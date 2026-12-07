@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """PopBlocks generation server: Unity -> HTTP -> AI models -> object files -> Unity.
 
-  python genserver.py                    # http://127.0.0.1:8765, main mode "claude" (Claude API)
+  python genserver.py --gpu 0            # GPU machine: "photoreal" (FLUX.2 klein + TRELLIS, Claude art direction)
+  python genserver.py                    # no GPU: "claude" shape programs and the mock modes
   python genserver.py --mock             # every request uses the mock generator (no key, no GPU)
-  python genserver.py --host 0.0.0.0     # reachable from a headset / other PC on the same network
-  python genserver.py --gpu 0            # on the GPU machine: also enables "flux_trellis"
+  python genserver.py --host 0.0.0.0     # reachable from other devices (no login: prefer an SSH tunnel)
 
 Claude API key: set the ANTHROPIC_API_KEY environment variable (or --api-key-file key.txt).
 Standard library only (Python 3.8+). See docs/PIPELINE.md for the protocol.
@@ -49,9 +49,12 @@ class Job:
         self.title, self.env = None, None
         self.created, self.started, self.finished = time.time(), None, None
         self.usage = None
+        self.notes = []
+        self.scene_files = {}
         self.objects = {t["id"]: {"id": t["id"], "role": t.get("role") or "", "cells": [pipeline.cell_name(*rc) for rc in t["cells"]],
-                                  "status": "pending", "kind": None, "label": "", "prompt": "", "files": {},
-                                  "stage": None, "error": None, "warnings": [], "seconds": None, "cached": False}
+                                  "status": "pending", "kind": None, "label": "", "prompt": "", "image_prompt": "",
+                                  "height_m": None, "files": {}, "stage": None, "error": None, "warnings": [],
+                                  "seconds": None, "cached": False}
                         for t in types}
 
     def obj(self, tid):
@@ -78,6 +81,16 @@ class Job:
         with self.lock:
             self.title = plan.get("title")
             self.env = plan.get("env")
+            self.scene_description = plan.get("scene_description")
+
+    def set_scene_file(self, kind, name):
+        with self.lock:
+            self.scene_files[kind] = name
+
+    def note(self, text):
+        with self.lock:
+            self.notes.append(text)
+        log(f"[{self.id}] note: {text}")
 
     def to_dict(self, base_url=""):
         with self.lock:
@@ -89,7 +102,11 @@ class Job:
             done = sum(o["status"] in ("done", "error") for o in objs)
             end = self.finished or time.time()
             return {"job_id": self.id, "status": self.status, "mode": self.req["mode"], "prompt": self.req["prompt"],
-                    "title": self.title, "env": self.env, "message": self.message, "error": self.error,
+                    "title": self.title, "env": self.env, "scene_description": getattr(self, "scene_description", None),
+                    "cell_size": self.req["cell_size"], "max_height": self.req["max_height"],
+                    "scene_files": dict(self.scene_files),
+                    "scene_urls": {k: base_url + "/files/" + v for k, v in self.scene_files.items()},
+                    "notes": list(self.notes), "message": self.message, "error": self.error,
                     "progress": {"done": done, "total": len(objs)}, "objects": objs, "usage": self.usage,
                     "elapsed_s": round(end - (self.started or self.created), 1) if self.started else 0.0}
 
@@ -113,6 +130,7 @@ class Server:
         self.gpu = a.gpu
         self.parallel = a.parallel
         self.mock_delay = a.mock_delay
+        self.check_images = not a.no_check_images
         self.client = ClaudeClient(backend=a.claude_backend, model=a.model, effort=a.effort,
                                    api_key=self._read_key(a.api_key_file), api_base=a.api_base,
                                    max_tokens=a.max_tokens, cwd=self.blockstage_dir, log=log)
@@ -170,8 +188,8 @@ class Server:
         gpu_ok = bool(self.gpu) and os.path.isfile(self.trellis_python)
         gpu_why = ("GPU " + self.gpu) if gpu_ok else ("start with --gpu 0 on the GPU machine" if not self.gpu
                                                        else f"TRELLIS venv not found: {self.trellis_python}")
-        return {"claude": {"ok": ok, "info": why},
-                "flux_trellis": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
+        return {"photoreal": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
+                "claude": {"ok": ok, "info": why},
                 "mock": {"ok": True, "info": "fake shape programs, no AI"},
                 "mock_glb": {"ok": True, "info": "fake GLB files, no AI"}}
 
@@ -220,6 +238,7 @@ def normalise_request(body, a):
     if not prompt:
         raise ValueError("'prompt' is required")
     mode = "mock" if a.mock and body.get("mode") != "mock_glb" else (body.get("mode") or a.default_mode)
+    mode = pipeline.MODE_ALIASES.get(mode, mode)
     if mode not in pipeline.MODES:
         raise ValueError(f"unknown mode {mode!r}; use one of {', '.join(pipeline.MODES)}")
     req = {"prompt": prompt, "mode": mode,
@@ -326,7 +345,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = reachable from other devices on the network")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where files, plans and logs go")
-    ap.add_argument("--default-mode", default="claude", choices=pipeline.MODES)
+    ap.add_argument("--default-mode", default=None, choices=pipeline.MODES,
+                    help="mode when a request names none (default: photoreal with --gpu, else claude)")
     ap.add_argument("--mock", action="store_true", help="answer every request with the mock generator")
     ap.add_argument("--claude-backend", default="api", choices=("api", "cli"),
                     help="api = Claude API with ANTHROPIC_API_KEY (default); cli = logged-in `claude` command")
@@ -342,8 +362,11 @@ def main():
     ap.add_argument("--trellis-script", default=None, help="default: blockstage/models/run_trellis.py")
     ap.add_argument("--flux-script", default=None, help="default: genserver/flux_image.py")
     ap.add_argument("--mock-delay", type=float, default=1.0, help="seconds per mock object (to see progress)")
+    ap.add_argument("--no-check-images", action="store_true", help="photoreal: skip Claude's check of the object photos")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
+    if a.default_mode is None:
+        a.default_mode = "photoreal" if a.gpu else "claude"
 
     srv = Server(a)
     Handler.srv = srv

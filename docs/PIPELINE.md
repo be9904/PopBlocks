@@ -3,8 +3,8 @@
 **TL;DR**
 
 - Unity sends the prompt and the current board to a small Python server (`python/genserver/genserver.py`). The server runs the AI models and returns one object file per **block type** (for example `R1k`). Unity builds or loads each object and shows it on every cell that holds that block.
-- **Main mode `claude`:** the Claude API does everything. It plans the scene, then writes one shape program per block type (the blockstage format: boxes, cylinders, spheres, tori). Unity builds the mesh itself, so no extra package is needed.
-- **Option `flux_trellis`:** FLUX.2 klein draws an image per type, then TRELLIS turns it into a textured `.glb` mesh. This needs an NVIDIA GPU on Linux, and Unity needs the glTFast package to load the result.
+- **Realistic objects, `photoreal` (GPU machine + Claude API key):** Claude plans the space, FLUX.2 klein draws a photo of the whole space, Claude looks at that photo and writes one product-photo prompt per object, FLUX.2 klein draws each object alone, Claude checks the pictures, and TRELLIS turns each picture into a textured `.glb`. `generate_to_unity.py` puts the meshes into `Assets/Generated/<name>/` and the **PopBlocks > Generated Objects...** window makes prefabs for the spawner (section 4).
+- **`claude`:** Claude API shape programs (boxes, cylinders, spheres, tori in solid colours). No GPU. Unity builds the mesh itself.
 - **Start with `mock`:** fake objects arrive instantly with no API key and no GPU. Run `python genserver.py --mock`, add `GenerationClient` + `GenerationDebugPanel`, press Play, then Generate.
 - To keep generated objects as project assets, run `python/genserver/to_unity.py`. It writes `.obj` + `.mtl` files (imported with no package) and `.glb` files (need glTFast).
 
@@ -16,7 +16,7 @@
  BlockBoardReceiver.PromptReceived          python/genserver/genserver.py  (HTTP :8765)
             │                                 │  claude:       Claude API plan → shape programs
             ▼                                 │                (blockstage SHAPE_SPEC + validator)
- GenerationClient ── POST /jobs ────────────► │  flux_trellis: Claude plan → FLUX.2 klein image
+ GenerationClient ── POST /jobs ────────────► │  photoreal: Claude plan → FLUX.2 klein photos  
             │      (prompt, board, roles)     │                → TRELLIS image→3D → .glb
             │ ◄──── GET /jobs/<id> (poll) ─── │  mock / mock_glb: instant fake objects
             │ ◄──── GET /files/<name> ─────── │  cache: same prompt + type → no new generation
@@ -34,7 +34,7 @@
 | Mode | Needs | Output | Typical time (estimate) |
 |---|---|---|---|
 | `claude` (main) | Claude API key (`ANTHROPIC_API_KEY`), internet | shape program `.json` + same mesh as `.glb` | about 20 to 60 s per scene, objects arrive one by one (not measured with the API yet) |
-| `flux_trellis` | Linux + NVIDIA GPU (about 19 GB), blockstage TRELLIS venv; Claude key optional (it writes better prompts) | textured `.glb` + `.png` image | about 30 to 40 s per object plus model loading (blockstage benchmark) |
+| `photoreal` (also accepted: `flux_trellis`) | Linux + NVIDIA GPU (about 19 GB), blockstage TRELLIS venv, Claude API key (without it: template prompts, no art direction or photo check) | textured `.glb` + object photo + concept photo of the space | about 5 to 7 min for 8 types (estimate from the blockstage benchmark: TRELLIS 14 to 38 s per object, FLUX about 1 s per image, plus model loading and Claude calls) |
 | `mock` | nothing | shape program `.json` + `.glb` | 1 s per object (`--mock-delay`) |
 | `mock_glb` | glTFast in Unity | `.glb` sized like TRELLIS output | 1 s per object |
 
@@ -57,16 +57,20 @@ Model: `claude-sonnet-5-5` by default (fast, good at shape programs). Use `--mod
 3. `python genserver.py` and check that the start-up lines say `mode claude OK`.
 4. In Unity set `Mode` to `claude`.
 
-Without an API key, `--claude-backend cli` uses the logged-in `claude` command instead, the same way `blockstage/gen.py` does.
+Without an API key, `--claude-backend cli` uses the logged-in `claude` command instead, the same way `blockstage/gen.py` does (no images: photoreal then skips the art direction and the photo check).
 
-### FLUX + TRELLIS (option, GPU machine)
+### Realistic objects into the Unity project (`photoreal`)
 
-1. On the Linux GPU machine, set up TRELLIS as in `python/blockstage/README.md` (`models/setup_trellis.sh`). FLUX.2 klein runs in the same venv.
-2. `python genserver.py --gpu 0` (plus the API key for Claude-written prompts). `mode flux_trellis OK` should appear.
-3. If Unity runs on another PC, use either option:
-   - SSH tunnel (simplest): `ssh -L 8765:127.0.0.1:8765 user@gpu-machine`. Unity keeps `http://127.0.0.1:8765`.
-   - Start with `--host 0.0.0.0` and set `Server Url` to `http://<gpu-ip>:8765`. See the HTTP note in section 8.
-4. Unity: install **glTFast** (Package Manager → + → Add package by name → `com.unity.cloud.gltfast`). Set `Mode` to `flux_trellis`.
+1. **GPU machine** (Linux, blockstage TRELLIS venv, see `python/blockstage/README.md`): `export ANTHROPIC_API_KEY=...`, then in `python/genserver` run `python3 genserver.py --gpu 0` (inside `tmux` so it keeps running). `mode photoreal OK` should appear.
+2. **Unity PC:** open a tunnel and leave it open: `ssh -N -L 8765:127.0.0.1:8765 user@gpu-machine`.
+3. **Unity PC:** in `python/genserver` run
+   `python generate_to_unity.py "cozy warm book popup" --scenario ../../Assets/BlockBoardScenarios/scenario1_cozy_book_popup.txt`.
+   It prints each step and writes `Assets/Generated/<name>/` (one `.glb` and photo per block type, `concept.png`, `manifest.json`).
+   Without `--scenario` it makes the final 8 block types. `--mode mock_glb` makes fake meshes with no GPU and no key, to test the Unity side.
+4. **Unity:** install **glTFast** (Package Manager → + → Add package by name → `com.unity.cloud.gltfast`) so `.glb` files import as models.
+5. **Unity:** open a scene with a `BlockBoardSpawner` (for example **PopBlocks > Open Offline Demo Scene**), then **PopBlocks > Generated Objects...**, pick the set, press **Make prefabs + apply to spawner**, save the scene, press Play.
+   Each object is turned by `Yaw` (default 180: glTF models face +Z, the board's front is −Z), scaled to the real height Claude planned but never wider than `Footprint fill` × cell, and saved as `Assets/Generated/<name>/Prefabs/<id>.prefab`. Old and new ids are mapped both ways (R1k ↔ R6k8, R2k2 ↔ R15k) because the scenario files still use the old ones.
+6. **Look:** for a less "model-like" picture use URP post-processing on the camera with a Global Volume (Tonemapping ACES, a little Bloom), Screen Space Ambient Occlusion on the URP renderer, soft shadows, and environment lighting from a skybox or HDRI. The meshes carry baked colour textures from TRELLIS, so do not override their materials with solid colours.
 
 ## 5. HTTP protocol (version 1)
 
@@ -108,7 +112,7 @@ Without an API key, `--claude-backend cli` uses the logged-in `claude` command i
 }
 ```
 
-- Job `status`: `queued`, `running`, `done` or `error`. Object `status`: `pending`, `running`, `done` or `error` (with `error` text). `stage` (flux_trellis only) is `image` or `mesh`.
+- Job `status`: `queued`, `running`, `done` or `error`. Object `status`: `pending`, `running`, `done` or `error` (with `error` text). `stage` (photoreal only) is `image` or `mesh`. Objects also carry `height_m` (planned real height) and, in photoreal, `image_prompt`. The job carries `scene_urls.concept_png` / `concept_jpg` (photo of the space), `scene_description` and `notes` (skipped steps, redrawn photos).
 - `kind` is `shape` (build from `urls.json`) or `glb` (load `urls.glb`). A job is `done` even if some objects failed. Check each object.
 - Other endpoints: `GET /health` lists which modes work, `GET /jobs` lists recent jobs, `GET /files/<name>` returns a file.
 
@@ -176,7 +180,7 @@ python to_unity.py concept ../blockstage/concepts/tea_house.json --dest ../../As
 ## 10. Tested and not tested
 
 - Tested:
-  - The server in all four modes. Claude mode ran against a fake Messages API: thinking blocks, a 529 retry, the blockstage fix loop and a broken answer. flux_trellis ran with fake FLUX/TRELLIS scripts: progressive results, one failed image, and template prompts without Claude.
+  - The server in all four modes. Claude mode ran against a fake Messages API: thinking blocks, a 529 retry, the blockstage fix loop and a broken answer. photoreal ran with fake FLUX/TRELLIS scripts and the fake API: concept photo, art direction with the photo attached, photo check with a redraw, template prompts without Claude, and `generate_to_unity.py` writing a set.
   - The cache and follow-up jobs with `style_of`.
   - The Unity scripts against stub Unity classes (C# 7.2): the mesh builder matches the Python mesher on 22 objects, triangle winding was checked by signed volume, and fitting math was checked. `GenerationClient` ran a full prompt → job → objects → spawner → new-type follow-up flow against the real server.
   - Exported `.glb` files load in trimesh.

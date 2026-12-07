@@ -166,7 +166,7 @@ public static class GlbObjectLoader
     /// glTF assets face +Z, our objects should face -Z (towards the person), hence the default 180.
     /// </summary>
     public static GameObject WrapAndFit(GameObject model, string name, Transform parent, float footprint,
-                                        float maxHeight, float fill, float yawDegrees)
+                                        float maxHeight, float fill, float yawDegrees, float targetHeight = 0f)
     {
         var pivot = new GameObject(name);
         pivot.transform.SetParent(parent, false);
@@ -178,7 +178,7 @@ public static class GlbObjectLoader
         if (!LocalMeshBounds(pivot.transform, out b)) return pivot;
         float scale;
         Vector3 offset;
-        ComputeFit(b, footprint, maxHeight, fill, out scale, out offset);
+        ComputeFitToHeight(b, footprint, targetHeight, maxHeight, fill, out scale, out offset);
         model.transform.localScale = Vector3.one * scale;
         model.transform.localPosition = offset;
         return pivot;
@@ -187,10 +187,24 @@ public static class GlbObjectLoader
     /// <summary>Uniform scale and offset that put bounds b on the floor, centred, inside the cell.</summary>
     public static void ComputeFit(Bounds b, float footprint, float maxHeight, float fill, out float scale, out Vector3 offset)
     {
+        ComputeFitToHeight(b, footprint, 0f, maxHeight, fill, out scale, out offset);
+    }
+
+    /// <summary>
+    /// Like ComputeFit, but aims for a real height (targetHeight, metres; 0 = as tall as maxHeight allows).
+    /// The footprint (footprint * fill on X and Z) always wins, so a wide object on a small cell ends up lower.
+    /// </summary>
+    public static void ComputeFitToHeight(Bounds b, float footprint, float targetHeight, float maxHeight, float fill,
+                                          out float scale, out Vector3 offset)
+    {
         float limit = float.MaxValue;
         if (b.size.x > 1e-6f) limit = Math.Min(limit, footprint * fill / b.size.x);
         if (b.size.z > 1e-6f) limit = Math.Min(limit, footprint * fill / b.size.z);
-        if (b.size.y > 1e-6f) limit = Math.Min(limit, maxHeight / b.size.y);
+        if (b.size.y > 1e-6f)
+        {
+            float h = targetHeight > 0f ? Math.Min(targetHeight, maxHeight) : maxHeight;
+            limit = Math.Min(limit, h / b.size.y);
+        }
         scale = limit == float.MaxValue ? 1f : limit;
         offset = new Vector3(-b.center.x * scale, -b.min.y * scale, -b.center.z * scale);
     }

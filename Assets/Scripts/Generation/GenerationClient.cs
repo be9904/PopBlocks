@@ -21,7 +21,7 @@ using UnityEngine.Networking;
 
 public class GenerationClient : MonoBehaviour
 {
-    public enum Mode { claude, flux_trellis, mock, mock_glb }
+    public enum Mode { photoreal, claude, mock, mock_glb }
 
     [Serializable]
     public class BlockRole
@@ -41,8 +41,8 @@ public class GenerationClient : MonoBehaviour
     [Header("Server (python/genserver/genserver.py)")]
     [Tooltip("http://127.0.0.1:8765 when the server runs on this PC. From a headset: the PC's LAN IP")]
     public string serverUrl = "http://127.0.0.1:8765";
-    [Tooltip("claude = Claude API shape programs (main). flux_trellis = FLUX + TRELLIS meshes (GPU). mock / mock_glb = fake objects for testing")]
-    public Mode mode = Mode.claude;
+    [Tooltip("photoreal = FLUX + TRELLIS textured meshes (GPU server). claude = Claude API shape programs. mock / mock_glb = fake objects for testing")]
+    public Mode mode = Mode.photoreal;
     [Tooltip("Optional Claude model id, e.g. claude-opus-5-5. Empty = the server's default")]
     public string claudeModel = "";
 
@@ -447,7 +447,8 @@ public class GenerationClient : MonoBehaviour
                 yield return GlbObjectLoader.Load(data, url, templateRoot, (go, err) => { model = go; error = err; });
                 if (gen != generation) { if (model != null) Destroy(model); yield break; }
                 if (model != null)
-                    template = GlbObjectLoader.WrapAndFit(model, name, templateRoot, CellSize, maxHeight, glbFill, glbYawDegrees);
+                    template = GlbObjectLoader.WrapAndFit(model, name, templateRoot, CellSize, maxHeight, glbFill, glbYawDegrees,
+                                                          (float)PopJson.Num(o, "height_m", 0));
             }
         }
         else error = "no file for kind '" + kind + "'";

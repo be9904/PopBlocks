@@ -11,7 +11,7 @@ public class GenerationDebugPanel : MonoBehaviour
     public string prompt = "cozy warm book popup";
     public bool show = true;
 
-    static readonly string[] ModeNames = { "claude", "flux_trellis", "mock", "mock_glb" };
+    static readonly string[] ModeNames = { "photoreal", "claude", "mock", "mock_glb" };
     Vector2 scroll;
 
     void Awake()
