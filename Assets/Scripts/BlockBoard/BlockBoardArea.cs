@@ -66,7 +66,7 @@ public class BlockBoardArea : MonoBehaviour
     public BlockBoardSpawner spawner;
 
     /// <summary>Area size in meters: x = width (C1..C4), y = depth (R1..R6).</summary>
-    public Vector2 AreaSize { get { return new Vector2(cols * cellWorldSize, rows * cellWorldSize); } }
+    public Vector2 AreaSize { get { return BoardCoordinates.BoardSize(rows, cols, cellWorldSize); } }
 
     /// <summary>Room meters per board meter (null-safe: 0 if the real pitch is not measured).</summary>
     public float ScaleFactor { get { return realCellPitch > 0f ? cellWorldSize / realCellPitch : 0f; } }
@@ -123,7 +123,7 @@ public class BlockBoardArea : MonoBehaviour
     /// <summary>Cell center on the floor, in world space.</summary>
     public Vector3 CellCenterWorld(int row, int col)
     {
-        return transform.TransformPoint(new Vector3((col + 0.5f) * cellWorldSize, 0f, (row + 0.5f) * cellWorldSize));
+        return transform.TransformPoint(BoardCoordinates.CellCenterLocal(row, col, cellWorldSize));
     }
 
     /// <summary>True if a world position (for example the headset) is inside the area.</summary>
@@ -167,7 +167,7 @@ public class BlockBoardArea : MonoBehaviour
             Font font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
             for (int r = 0; r < rows; r++)
                 for (int c = 0; c < cols; c++)
-                    MakeLabel(BlockBoardReceiver.CellName(r, c),
+                    MakeLabel(BoardCoordinates.CellLabel(r, c),
                               new Vector3((c + 0.5f) * cellWorldSize, 0.004f, (r + 0.15f) * cellWorldSize), font);
         }
     }

@@ -147,13 +147,22 @@ public class BlockBoardReceiver : MonoBehaviour
     /// <summary>(row, col) → board label such as "R1C1".</summary>
     public static string CellName(int row, int col)
     {
-        return "R" + (row + 1) + "C" + (col + 1);
+        return BoardCoordinates.CellLabel(row, col);
     }
 
     /// <summary>Feed one JSON message as if it came from the board (used by BlockBoardReplay).</summary>
     public void InjectMessage(string json)
     {
         Handle(json, "replay");
+    }
+
+    /// <summary>
+    /// Change one cell from inside Unity (mouse editing in test scenes); raises the same events as the board.
+    /// id "" = empty, "?" = unknown block. With the real board connected, its next "state" overrides this.
+    /// </summary>
+    public void SetBlockLocal(int row, int col, string id)
+    {
+        SetCell(row, col, id ?? "", -1);
     }
 
     /// <summary>Ask the ESP32 to send its full state now.</summary>

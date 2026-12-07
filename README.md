@@ -34,7 +34,10 @@ PopBlocks/                           Unity project at the repository root
 | `Assets/Scripts/BlockBoard/BlockBoardSpawner.cs` | Unity | Example: cell ↔ world position (`CellToWorld`, `TryWorldToCell`), spawns a prefab per block id |
 | `Assets/Scripts/BlockBoard/BlockBoardArea.cs` | Unity | Skeleton: life-size board area on the floor (outline, grid, labels, standing zone), placed in front of the user at start; links the spawner |
 | `Assets/Scripts/BlockBoard/BlockBoardReplay.cs` | Unity | Plays a scenario file into the receiver (no board, no network); receiver `Use Network` off |
-| `Assets/BlockBoardScenarios/*.txt` | Unity / PC | Three block-input scenarios with a prompt (docs/SCENARIOS.md) |
+| `Assets/Scripts/BlockBoard/BoardCoordinates.cs` | Unity | The single source of the cell ↔ position math (labels, indices, cell centers/bounds, point → cell, snapping); spawner and area use it |
+| `Assets/Scripts/BlockBoard/Editor/BlockBoardDemoSceneBuilder.cs` | Unity Editor | Menu **PopBlocks → Open Offline Demo Scene**: desktop scene with the board area and scenario 1 on loop (no headset needed) |
+| `Assets/Scripts/BlockBoard/Scene/` | Unity | Prompt scene: edit blocks with the mouse, type a prompt, Confirm, and the board becomes a 3D scene (menu **PopBlocks → Open Prompt Scene Test**, docs/PROMPT_SCENE.md) |
+| `Assets/BlockBoardScenarios/*.txt` | Unity / PC | Three block-input scenarios with a prompt (docs/SCENARIOS.md), plus `test_coordinates_check.txt` (corners and row/column walks, to check the mapping) |
 | `python/tools/replay_board.py` | PC | Plays a scenario file over UDP like the real board |
 | `python/tools/fake_board.py` | PC | Fake board that sends the same messages, for working without the hardware |
 | `python/tools/udp_monitor.py` | PC | Prints the board's messages without Unity (network check) |

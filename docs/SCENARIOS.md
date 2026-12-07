@@ -18,6 +18,9 @@ Wi-Fi or Python. Each scenario: 10 blocks are placed one by one, then a **prompt
 2. Add `BlockBoardReplay` to the same object and drag a scenario file into **Scenario**.
 3. Press Play. `BlockPlaced`, `BlockRemoved`, `UnknownBlock` and `PromptReceived` fire exactly as with the real board.
    - Keys: Space = pause / resume, N = next message now, Backspace = restart. `Speed` = 2 plays twice as fast; `Loop` repeats.
+   - Shortcut: menu **PopBlocks → Open Offline Demo Scene** builds a desktop scene with all of this set up (scenario 1, on loop).
+   - `test_coordinates_check.txt` (same format, no prompt) places blocks on the four corners and walks along row 1 and column 1,
+     to check that R1C1 is front-left, C1 → C4 runs +X and R1 → R6 runs +Z (away from the user).
 
 **B. Over UDP, like the real board (Use Network on)**
 
