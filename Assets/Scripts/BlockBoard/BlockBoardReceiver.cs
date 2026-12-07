@@ -156,6 +156,15 @@ public class BlockBoardReceiver : MonoBehaviour
         Handle(json, "replay");
     }
 
+    /// <summary>
+    /// Change one cell from inside Unity (mouse editing in test scenes); raises the same events as the board.
+    /// id "" = empty, "?" = unknown block. With the real board connected, its next "state" overrides this.
+    /// </summary>
+    public void SetBlockLocal(int row, int col, string id)
+    {
+        SetCell(row, col, id ?? "", -1);
+    }
+
     /// <summary>Ask the ESP32 to send its full state now.</summary>
     public void RequestSync()
     {
