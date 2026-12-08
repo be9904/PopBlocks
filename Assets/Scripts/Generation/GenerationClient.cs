@@ -370,7 +370,7 @@ public class GenerationClient : MonoBehaviour
             }
             if (req.result != UnityWebRequest.Result.Success)
             {
-                Fail("server not reachable at " + baseUrl + " (" + req.error + "). Is genserver.py running?", gen);
+                Fail(UnreachableMessage(baseUrl, req.error), gen);
                 yield break;
             }
             object accepted = PopJson.Parse(req.downloadHandler.text);
@@ -546,6 +546,17 @@ public class GenerationClient : MonoBehaviour
             if (req.result != UnityWebRequest.Result.Success) done(null, "download failed: " + req.error + " (" + url + ")");
             else done(req.downloadHandler.data, null);
         }
+    }
+
+    string UnreachableMessage(string baseUrl, string error)
+    {
+        string hint = (error ?? "").IndexOf("timeout", StringComparison.OrdinalIgnoreCase) >= 0
+            ? "No answer within " + requestTimeoutSeconds + " s. The SSH tunnel is probably stuck, closed or points to the " +
+              "wrong address. Restart it:  ssh -N -o ServerAliveInterval=30 -L <port>:<container IP>:8765 user@server  " +
+              "then right-click Generation Client > Check server (/health); the genserver window should print '<- GET /health'."
+            : "Is genserver.py running, and is the SSH tunnel open on this port? " +
+              "Right-click Generation Client > Check server (/health) to test.";
+        return "server not reachable at " + baseUrl + " (" + error + "). " + hint;
     }
 
     const string InsecureHttpHint =

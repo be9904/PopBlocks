@@ -322,6 +322,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _arrived(self, extra=""):
+        """Prints each request as it arrives, so this window shows that Unity reached the server.
+        Job polls (about once a second) are printed once per job, file downloads only with --verbose."""
+        path = self.path.split("?", 1)[0]
+        who = self.client_address[0]
+        m = re.match(r"^/jobs/(j\d+)$", path)
+        if m and self.command == "GET":
+            polled = self.srv.__dict__.setdefault("polled", set())
+            if m.group(1) not in polled:
+                polled.add(m.group(1))
+                log(f"<- {who} is checking job {m.group(1)} (polls about once a second; not printed again)")
+            elif self.srv.a.verbose:
+                log(f"<- GET {path} from {who}")
+            return
+        if path.startswith("/files/") and not self.srv.a.verbose:
+            return
+        log(f"<- {self.command} {path} from {who}{extra}")
+
     def _base(self):
         host = self.headers.get("Host") or f"127.0.0.1:{self.srv.a.port}"
         return "http://" + host
@@ -334,6 +352,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        self._arrived()
         path = self.path.split("?", 1)[0]
         s = self.srv
         if path in ("/", "/health"):
@@ -362,7 +381,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            self._arrived(f" ({n} bytes)")
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            if isinstance(body, dict):
+                log(f"   prompt {body.get('prompt')!r}, mode {body.get('mode')}, "
+                    f"{len(body.get('blocks') or [])} block(s) on the board, {len(body.get('types') or [])} type(s) asked")
             job = self.srv.submit(body)
             d = job.to_dict(self._base())
             # A readable answer that Unity prints in its Console, so the link can be checked (e.g. with --mock)
@@ -373,6 +396,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"[{job.id}] reply to {self.client_address[0]}: {d['reply']}")
             return self._send(200, d)
         except (ValueError, KeyError, TypeError) as e:
+            log(f"   rejected: {e}")
             return self._send(400, {"error": str(e)})
 
 
@@ -415,6 +439,7 @@ def main():
         log(f"  mode {name:<13} {'OK ' if m['ok'] else 'off'}  {m['info']}")
     if a.mock:
         log("  --mock: every request is answered by the mock generator")
+    log("  waiting for requests; each one is printed here as  <- METHOD /path from <address>")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
