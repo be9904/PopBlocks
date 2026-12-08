@@ -122,3 +122,6 @@ __pycache__/
 
 # files the Claude desktop app saves into this folder
 Claude outputs/
+
+# Runtime generated files
+/[Aa]ssets/Generated/
