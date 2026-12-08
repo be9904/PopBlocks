@@ -21,7 +21,8 @@ using UnityEngine.Networking;
 
 public class GenerationClient : MonoBehaviour
 {
-    public enum Mode { photoreal, claude, mock, mock_glb }
+    // New modes go at the end: scenes store the number, so the order of the existing ones must not change.
+    public enum Mode { photoreal, claude, mock, mock_glb, layout }
 
     [Serializable]
     public class BlockRole
@@ -35,6 +36,7 @@ public class GenerationClient : MonoBehaviour
     public class ObjectInfo
     {
         public string id, role, status, stage, kind, label, error;
+        public string messageId;   // the request that makes this object (see GeneratedObjectInfo)
         public bool cached;
     }
 
@@ -44,8 +46,10 @@ public class GenerationClient : MonoBehaviour
              "\"127.0.0.1:64123\" works too. Can be changed during Play (used from the next prompt). " +
              "Right-click this component > Check server (/health) to test it.")]
     public string serverUrl = "http://127.0.0.1:64123";
-    [Tooltip("photoreal = FLUX + TRELLIS textured meshes (GPU server). claude = Claude API shape programs. mock / mock_glb = fake objects for testing")]
-    public Mode mode = Mode.photoreal;
+    [Tooltip("layout = FLUX photo of the space drawn from the board layout (blocks as coloured boxes), each block type's " +
+             "object cut out of it and made 3D with TRELLIS (GPU server). photoreal = FLUX + TRELLIS from text only. " +
+             "claude = Claude API shape programs. mock / mock_glb = fake objects for testing")]
+    public Mode mode = Mode.layout;
     [Tooltip("Optional Claude model id, e.g. claude-opus-5-5. Empty = the server's default")]
     public string claudeModel = "";
 
@@ -108,6 +112,8 @@ public class GenerationClient : MonoBehaviour
     public string Status { get; private set; }
     public bool IsBusy { get { return running != null; } }
     public string CurrentPrompt { get; private set; }
+    /// <summary>Id of the current prompt message, e.g. p1208-213405. Sent to the server and put on the objects it makes.</summary>
+    public string CurrentMessageId { get; private set; }
     public string Title { get; private set; }
     public Color? FloorColor { get; private set; }
     public Color? WallColor { get; private set; }
@@ -250,6 +256,8 @@ public class GenerationClient : MonoBehaviour
     {
         if (string.IsNullOrEmpty(prompt)) return;
         CurrentPrompt = prompt.Trim();
+        CurrentMessageId = NewMessageId();
+        followUps = 0;
         styleJobId = null;
         waitingTypes.Clear();
         var ids = new List<string>();
@@ -298,13 +306,31 @@ public class GenerationClient : MonoBehaviour
         running = null;
     }
 
+    // ---- message ids: p<month><day>-<hour><minute><second>, readable and in time order
+    string currentRequestId;
+    int followUps;
+    static string lastIdBase;
+    static int sameSecond;
+
+    static string NewMessageId()
+    {
+        string id = "p" + DateTime.Now.ToString("MMdd-HHmmss");
+        if (id == lastIdBase) return id + (char)('a' + Mathf.Min(sameSecond++, 25));   // more prompts in one second: ...a, ...b
+        lastIdBase = id;
+        sameSecond = 0;
+        return id;
+    }
+
     void StartJob(List<string> ids, bool followUp)
     {
         if (ids.Count == 0) { Status = "nothing to generate (no blocks on the board)"; return; }
         CancelRunning();
+        if (string.IsNullOrEmpty(CurrentMessageId)) CurrentMessageId = NewMessageId();
+        // follow-ups (block types placed later, same style) keep the prompt's id with a number
+        currentRequestId = followUp ? CurrentMessageId + "-" + (++followUps) : CurrentMessageId;
         if (!followUp) objects.Clear();
         objects.RemoveAll(o => ids.Contains(o.id));
-        foreach (var id in ids) objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending" });
+        foreach (var id in ids) objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending", messageId = currentRequestId });
         running = StartCoroutine(RunJob(BuildRequest(ids, followUp), generation));
     }
 
@@ -336,7 +362,7 @@ public class GenerationClient : MonoBehaviour
             { "rows", receiver != null && receiver.Rows > 0 ? receiver.Rows : 6 },
             { "cols", receiver != null && receiver.Cols > 0 ? receiver.Cols : 4 },
             { "cell_size", CellSize }, { "max_height", maxHeight },
-            { "blocks", blocks }, { "types", types },
+            { "blocks", blocks }, { "types", types }, { "request_id", currentRequestId ?? "" },
         };
         if (!string.IsNullOrEmpty(claudeModel)) body["model"] = claudeModel;
         if (followUp && !string.IsNullOrEmpty(styleJobId)) body["style_of"] = styleJobId;
@@ -347,7 +373,8 @@ public class GenerationClient : MonoBehaviour
     {
         string prompt = CurrentPrompt;
         Status = "sending request";
-        if (logServerMessages) Debug.Log("[Generation] sending prompt to " + ServerBaseUrl + "/jobs (mode " + mode + "): " + prompt);
+        if (logServerMessages)
+            Debug.Log("[Generation] sending message " + currentRequestId + " to " + ServerBaseUrl + "/jobs (mode " + mode + "): " + prompt);
         if (Started != null) Started(prompt);
         string baseUrl = ServerBaseUrl;
 
@@ -384,6 +411,7 @@ public class GenerationClient : MonoBehaviour
         if (styleJobId == null) styleJobId = jobId;
         var handled = new HashSet<string>();
         string lastServerMessage = null;
+        var loggedPictures = new HashSet<string>();
 
         while (true)
         {
@@ -406,6 +434,7 @@ public class GenerationClient : MonoBehaviour
             if (job != null)
             {
                 ApplyScene(job);
+                LogScenePictures(job, loggedPictures);
                 Status = PopJson.Str(job, "message", "");
                 if (logServerMessages && !string.IsNullOrEmpty(Status) && Status != lastServerMessage)
                 {
@@ -450,6 +479,23 @@ public class GenerationClient : MonoBehaviour
         return info;
     }
 
+    // Links to the pictures the server made for this job (layout drawing, scene photo, concept photo), once each.
+    // They open in a browser on this PC while the SSH tunnel is open.
+    void LogScenePictures(object job, HashSet<string> logged)
+    {
+        if (!logServerMessages) return;
+        var urls = PopJson.Obj(job, "scene_urls");
+        if (urls == null) return;
+        string[,] names = { { "layout_jpg", "board layout drawing" }, { "scene_jpg", "scene photo (FLUX)" }, { "concept_jpg", "concept photo (FLUX)" } };
+        for (int i = 0; i < names.GetLength(0); i++)
+        {
+            string key = names[i, 0];
+            if (logged.Contains(key) || !PopJson.Has(urls, key)) continue;
+            logged.Add(key);
+            Debug.Log("[Generation] " + names[i, 1] + ": " + PopJson.Str(urls, key));
+        }
+    }
+
     void ApplyScene(object job)
     {
         string title = PopJson.Str(job, "title");
@@ -470,14 +516,16 @@ public class GenerationClient : MonoBehaviour
     {
         var urls = PopJson.Obj(o, "urls");
         string kind = PopJson.Str(o, "kind");
-        string name = "Gen_" + info.id + "_" + (info.label ?? "");
+        string name = "Gen_" + (string.IsNullOrEmpty(info.messageId) ? "" : info.messageId + "_") + info.id + "_" + (info.label ?? "");
+        string sourceFile = "";
         GameObject template = null;
         string error = null;
 
         if (kind == "shape" && urls != null && PopJson.Has(urls, "json"))
         {
             string text = null;
-            yield return Download(PopJson.Str(urls, "json"), (bytes, err) =>
+            sourceFile = PopJson.Str(urls, "json");
+            yield return Download(sourceFile, (bytes, err) =>
             {
                 error = err;
                 if (bytes != null) text = Encoding.UTF8.GetString(bytes);
@@ -503,6 +551,7 @@ public class GenerationClient : MonoBehaviour
         {
             byte[] data = null;
             string url = PopJson.Str(urls, "glb");
+            sourceFile = url;
             yield return Download(url, (bytes, err) => { data = bytes; error = err; });
             if (gen != generation) yield break;
             if (data != null)
@@ -524,6 +573,16 @@ public class GenerationClient : MonoBehaviour
             Debug.LogWarning("[Generation] " + info.id + " failed: " + info.error);
             yield break;
         }
+        // which message made it: visible in the Inspector of the template and of every copy on the cells
+        var tag = template.GetComponent<GeneratedObjectInfo>();
+        if (tag == null) tag = template.AddComponent<GeneratedObjectInfo>();
+        tag.messageId = info.messageId;
+        tag.prompt = prompt;
+        tag.blockId = info.id;
+        tag.label = info.label;
+        tag.mode = mode.ToString();
+        tag.file = string.IsNullOrEmpty(sourceFile) ? "" : sourceFile.Substring(sourceFile.LastIndexOf('/') + 1);
+
         GameObject old;
         templates.TryGetValue(info.id, out old);
         templates[info.id] = template;

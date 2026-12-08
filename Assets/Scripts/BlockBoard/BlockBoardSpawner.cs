@@ -217,6 +217,8 @@ public class BlockBoardSpawner : MonoBehaviour
         }
         go.transform.localRotation = Quaternion.identity;
         go.name = "Block_" + BlockBoardReceiver.CellName(row, col) + "_" + id;
+        var made = go.GetComponent<GeneratedObjectInfo>();   // AI object: add the id of the prompt message that made it
+        if (made != null && !string.IsNullOrEmpty(made.messageId)) go.name += "_" + made.messageId;
         spawned[Key(row, col)] = go;
     }
 

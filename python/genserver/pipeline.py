@@ -15,6 +15,14 @@ needs no new generation. Modes:
                 5) TRELLIS image->3D turns each picture into a textured .glb
                 Without a Claude key the prompts come from templates and steps 3 and 4b are skipped.
                 ("flux_trellis" is accepted as another name for this mode.)
+  layout        realistic textured meshes that follow the board (GPU machine; Claude key optional):
+                1) the board is drawn as simple primitives: a gray board and one coloured box per block
+                   (one colour per block type), seen from the entrance
+                2) FLUX.2 klein turns that picture into a photo of the space in the prompt's style, with real
+                   furniture where the boxes are (same camera, the prompt says what each colour is)
+                3) each block type's object is cut out of that photo and redrawn alone on white (FLUX.2 klein)
+                4) TRELLIS image->3D turns each picture into a textured .glb
+                See layout_scene.py. ("flux_layout" is accepted as another name for this mode.)
   claude        Claude API shape programs (primitives, solid colours), no GPU
                 -> .json (built by Unity at runtime) + .glb (same mesh)
   mock          instant fake shape programs (no Claude, no GPU) for building the Unity side
@@ -25,6 +33,7 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -33,8 +42,8 @@ import meshing
 import mock_gen
 from claude_api import ClaudeError
 
-MODES = ("photoreal", "claude", "mock", "mock_glb")
-MODE_ALIASES = {"flux_trellis": "photoreal"}
+MODES = ("photoreal", "claude", "mock", "mock_glb", "layout")
+MODE_ALIASES = {"flux_trellis": "photoreal", "flux_layout": "layout"}
 
 # Typical real heights (m) by role word, used when Claude gives none
 ROLE_HEIGHTS = [(("counter", "desk"), 1.0), (("plant", "tree", "flower"), 1.3), (("lamp", "light"), 1.6),
@@ -262,7 +271,7 @@ def run_jsonl(cmd, env, cwd, log_path, on_record):
 
 def gpu_env(ctx):
     if not ctx.gpu:
-        raise GenError("photoreal needs a GPU: start genserver with --gpu 0 on the GPU machine")
+        raise GenError("photoreal / layout need a GPU: start genserver with --gpu 0 on the GPU machine")
     if not os.path.isfile(ctx.trellis_python):
         raise GenError(f"FLUX / TRELLIS python not found: {ctx.trellis_python} (see blockstage/models/setup_trellis.sh)")
     env = os.environ.copy()
@@ -270,11 +279,53 @@ def gpu_env(ctx):
     return env
 
 
+# ---------------------------------------------------------------------------- delivery
+
+DELIVER_KINDS = ("glb", "json")   # only the 3D files go to Unity; pictures stay on the server
+
+
+def deliver(ctx, job, tid, meta):
+    """
+    The object's 3D files under the message id of this request: <message id>_<type id>.glb (or .json),
+    next to the cached files, so Unity (and anyone looking at out/files) can tell which message made them.
+    Returns meta with only those files.
+    """
+    rid = job.req.get("request_id") or job.id
+    out = {}
+    for kind, name in (meta.get("files") or {}).items():
+        if kind not in DELIVER_KINDS:
+            continue
+        src = os.path.join(ctx.files_dir, name)
+        dst_name = f"{rid}_{tid}{os.path.splitext(name)[1]}"
+        dst = os.path.join(ctx.files_dir, dst_name)
+        try:
+            if os.path.exists(dst):
+                os.remove(dst)
+            try:
+                os.link(src, dst)          # no copy when the file system allows it
+            except OSError:
+                shutil.copyfile(src, dst)
+            out[kind] = dst_name
+        except OSError:
+            out[kind] = name               # could not rename: send the cached file
+    return dict(meta, files=out)
+
+
+def finish(ctx, job, tid, **meta):
+    """Marks an object done with its files delivered under the message id."""
+    job.update_obj(tid, status="done", **deliver(ctx, job, tid, meta))
+
+
 # ---------------------------------------------------------------------------- the job runner
 
+def layout_sig(req):
+    return sorted((b["row"], b["col"], b["id"]) for b in req["blocks"])
+
+
 def obj_key(mode, concept, req, t):
+    extra = [layout_sig(req), req["rows"], req["cols"]] if mode == "layout" else []
     return key_of("obj", 1, mode, concept, t["id"], t.get("role") or "", t.get("prompt") or "",
-                  req["cell_size"], req["max_height"], req.get("model") or "", req.get("seed", 0))
+                  req["cell_size"], req["max_height"], req.get("model") or "", req.get("seed", 0), *extra)
 
 
 def plan_key(concept, req):
@@ -290,8 +341,8 @@ def run_job(ctx, job):
         k = obj_key(mode, concept, req, t)
         meta = ctx.cache_get(k) if use_cache else None
         if meta:
-            job.update_obj(t["id"], status="done", cached=True,
-                           **{f: meta[f] for f in ("kind", "label", "prompt", "files", "height_m", "image_prompt") if f in meta})
+            finish(ctx, job, t["id"], cached=True,
+                   **{f: meta[f] for f in ("kind", "label", "prompt", "files", "height_m", "image_prompt") if f in meta})
         else:
             todo.append((t, k))
     if not todo:
@@ -316,7 +367,7 @@ def run_job(ctx, job):
                 files, kind = {"glb": k + ".glb"}, "glb"
             meta = {"kind": kind, "label": obj["label"], "prompt": obj["prompt"], "files": files, "height_m": height}
             ctx.cache_put(k, meta)
-            job.update_obj(t["id"], status="done", **meta)
+            finish(ctx, job, t["id"], **meta)
         return
 
     # --- plan (shared by claude and photoreal)
@@ -350,6 +401,8 @@ def run_job(ctx, job):
 
     if mode == "claude":
         run_claude_shapes(ctx, job, concept, plan, todo)
+    elif mode == "layout":
+        run_layout(ctx, job, concept, plan, todo)
     else:
         run_photoreal(ctx, job, concept, plan, todo)
 
@@ -375,7 +428,7 @@ def run_claude_shapes(ctx, job, concept, plan, todo):
             t = futs[fut]
             try:
                 meta, warnings, secs = fut.result()
-                job.update_obj(t["id"], status="done", seconds=round(secs, 1), warnings=warnings, **meta)
+                finish(ctx, job, t["id"], seconds=round(secs, 1), warnings=warnings, **meta)
             except (ClaudeError, GenError, Exception) as e:
                 job.update_obj(t["id"], status="error", error=f"{type(e).__name__}: {e}")
 
@@ -516,6 +569,11 @@ def run_photoreal(ctx, job, concept, plan, todo):
         job.update_obj(t["id"], stage="mesh", files={"png": k + ".png"})
 
     # 5) TRELLIS: photo -> textured mesh
+    run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path)
+
+
+def run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path):
+    """TRELLIS image->3D for [(type, key)] whose <key>.png exists; finishes those objects (done / error)."""
     if not drawn:
         return
     trellis_jobs = [{"image": os.path.join(ctx.files_dir, k + ".png"), "out": os.path.join(ctx.files_dir, k + ".glb"),
@@ -531,10 +589,10 @@ def run_photoreal(ctx, job, concept, plan, todo):
         if rec.get("ok"):
             item = plan["objects"][t["id"]]
             meta = {"kind": "glb", "label": item.get("label", ""), "prompt": item.get("prompt", ""),
-                    "image_prompt": prompts[t["id"]], "height_m": item.get("height_m"),
+                    "image_prompt": prompts.get(t["id"], ""), "height_m": item.get("height_m"),
                     "files": {"glb": k + ".glb", "png": k + ".png"}}
             ctx.cache_put(k, meta)
-            job.update_obj(t["id"], status="done", stage=None, seconds=rec.get("gen_s"), **meta)
+            finish(ctx, job, t["id"], stage=None, seconds=rec.get("gen_s"), **meta)
         else:
             job.update_obj(t["id"], status="error", error="TRELLIS: " + str(rec.get("error")))
 
@@ -543,3 +601,72 @@ def run_photoreal(ctx, job, concept, plan, todo):
     for i, (t, _) in enumerate(drawn):
         if i not in seen:
             job.update_obj(t["id"], status="error", error=f"TRELLIS gave no result (see logs/{job.id}.log)")
+
+
+# ---------------------------------------------------------------------------- layout mode
+
+def run_layout(ctx, job, concept, plan, todo):
+    """Board layout picture -> FLUX scene photo -> one cut-out object photo per type -> TRELLIS (see layout_scene.py)."""
+    env = gpu_env(ctx)
+    req = job.req
+    seed = int(req.get("seed", 0))
+    log_path = os.path.join(ctx.logs_dir, job.id + ".log")
+    script = os.path.join(os.path.dirname(ctx.flux_script), "layout_scene.py")
+    out_dir = getattr(ctx, "layout_dir", None) or os.path.join(ctx.out_dir, "layout")
+    prefix = req.get("request_id") or job.id     # pictures: <out>/layout/<message id>_layout.png, ..._scene.png ...
+    spec = {"prompt": concept, "scene_description": plan.get("scene_description", ""), "seed": seed,
+            "rows": req["rows"], "cols": req["cols"], "cell": req["cell_size"], "max_height": req["max_height"],
+            "out_dir": out_dir, "prefix": prefix,
+            "blocks": [{"row": b["row"], "col": b["col"], "id": b["id"]} for b in req["blocks"]],
+            "types": []}
+    for t, k in todo:
+        item = plan["objects"][t["id"]]
+        spec["types"].append({"id": t["id"], "label": item.get("label") or t.get("role") or t["id"],
+                              "prompt": item.get("prompt", ""), "height_m": item.get("height_m"),
+                              "out": os.path.join(ctx.files_dir, k + ".png"), "preview": os.path.join(ctx.files_dir, k + ".jpg")})
+        job.update_obj(t["id"], status="running", stage="layout")
+    # types already done (cache) still stand on the board, so their boxes are drawn too
+    for o in job.objects.values():
+        if o["id"] not in {t["id"] for t, _ in todo}:
+            spec["types"].append({"id": o["id"], "label": o.get("label") or o.get("role") or o["id"],
+                                  "height_m": o.get("height_m"), "skip": True})
+    path = os.path.join(ctx.logs_dir, job.id + "_layout.json")
+    ctx.save_json(path, spec)
+
+    by_id = {t["id"]: (t, k) for t, k in todo}
+    prompts = {}
+    drawn = []
+
+    def on_rec(rec):
+        step = rec.get("step")
+        if step == "layout" and rec.get("ok"):
+            job.note("layout drawing saved: " + rec["out"])
+            job.set_message("FLUX.2 klein: photo of the space from the board layout")
+            for t, _ in todo:
+                job.update_obj(t["id"], stage="scene")
+        elif step == "scene":
+            if rec.get("ok"):
+                job.note("scene photo saved: " + rec["out"])
+                job.note("scene prompt: " + rec.get("prompt", ""))
+                job.set_message(f"FLUX.2 klein: cutting out {len(todo)} object(s) from the photo")
+                for t, _ in todo:
+                    job.update_obj(t["id"], stage="object image")
+            else:
+                job.note("FLUX scene failed: " + str(rec.get("error")))
+        elif step == "object" and rec.get("id") in by_id:
+            t, k = by_id[rec["id"]]
+            if rec.get("ok"):
+                prompts[t["id"]] = rec.get("prompt", "")
+                job.update_obj(t["id"], stage="mesh", image_prompt=prompts[t["id"]])
+                drawn.append((t, k))
+                if rec.get("cell"):
+                    job.note(f"{t['id']}: object cut from {rec['cell']} of the photo")
+            else:
+                job.update_obj(t["id"], status="error", error="FLUX object picture: " + str(rec.get("error")))
+
+    job.set_message("drawing the board layout")
+    run_jsonl([ctx.trellis_python, script, "--job", path], env, os.path.dirname(script), log_path, on_rec)
+    for t, k in todo:
+        if (t, k) not in drawn and job.obj(t["id"])["status"] != "error":
+            job.update_obj(t["id"], status="error", error=f"no object picture (see logs/{job.id}.log)")
+    run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path)

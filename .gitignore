@@ -119,3 +119,6 @@ python/genserver/out/
 python/genserver/api_key.txt
 __pycache__/
 *.pyc
+
+# files the Claude desktop app saves into this folder
+Claude outputs/

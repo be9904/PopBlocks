@@ -120,7 +120,8 @@ class Job:
                 objs.append(o)
             done = sum(o["status"] in ("done", "error") for o in objs)
             end = self.finished or time.time()
-            return {"job_id": self.id, "status": self.status, "mode": self.req["mode"], "prompt": self.req["prompt"],
+            return {"job_id": self.id, "request_id": self.req.get("request_id"), "status": self.status,
+                    "mode": self.req["mode"], "prompt": self.req["prompt"],
                     "title": self.title, "env": self.env, "scene_description": getattr(self, "scene_description", None),
                     "cell_size": self.req["cell_size"], "max_height": self.req["max_height"],
                     "scene_files": dict(self.scene_files),
@@ -139,6 +140,10 @@ class Server:
         self.files_dir = os.path.join(self.out_dir, "files")
         self.plans_dir = os.path.join(self.out_dir, "plans")
         self.logs_dir = os.path.join(self.out_dir, "logs")
+        # layout mode: board drawings, scene photos, crops and object pictures pile up here (named <message id>_...);
+        # they are not sent to Unity
+        self.layout_dir = os.path.abspath(a.layout_out) if a.layout_out else os.path.join(self.out_dir, "layout")
+        os.makedirs(self.layout_dir, exist_ok=True)
         for d in (self.files_dir, self.plans_dir, self.logs_dir):
             os.makedirs(d, exist_ok=True)
         self.blockstage_dir = os.path.abspath(a.blockstage)
@@ -218,6 +223,8 @@ class Server:
         else:
             gpu_ok, gpu_why = True, f"GPU {self.gpu}, {self.trellis_python}"
         return {"photoreal": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
+                "layout": {"ok": gpu_ok, "info": "scene photo from the board layout; " + gpu_why +
+                           ("" if ok else "; labels from the block roles (no Claude)")},
                 "claude": {"ok": ok, "info": why},
                 "mock": {"ok": True, "info": "fake shape programs, no AI"},
                 "mock_glb": {"ok": True, "info": "fake GLB files, no AI"}}
@@ -229,12 +236,15 @@ class Server:
         if not types:
             raise ValueError("nothing to generate: no block types in 'types' or 'blocks'")
         job_id = "j%04d" % next(self.counter)
+        if not req.get("request_id"):
+            req["request_id"] = job_id   # clients that send no message id
         job = Job(job_id, req, types)
         with self.jobs_lock:
             self.jobs[job_id] = job
             self.order.append(job_id)
         self.queue.put(job)
-        log(f"[{job_id}] queued: mode={req['mode']} prompt={req['prompt']!r} types={[t['id'] for t in types]}")
+        log(f"[{job_id}] queued: message {req['request_id']}, mode={req['mode']} prompt={req['prompt']!r} "
+            f"types={[t['id'] for t in types]}")
         return job
 
     def _worker(self):
@@ -260,6 +270,12 @@ class Server:
             job.finished = time.time()
 
 
+def clean_id(value, limit=48):
+    """A message id from the client (Unity), safe for file names: letters, digits, - and _ only. None if empty."""
+    text = re.sub(r"[^A-Za-z0-9_\-]", "", str(value or ""))[:limit]
+    return text or None
+
+
 def normalise_request(body, a):
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
@@ -275,7 +291,8 @@ def normalise_request(body, a):
            "cell_size": float(body.get("cell_size") or 0.6), "max_height": float(body.get("max_height") or 1.8),
            "blocks": [], "types": body.get("types") or [], "model": body.get("model") or None,
            "seed": int(body.get("seed") or 0), "no_cache": bool(body.get("no_cache")),
-           "style_of": body.get("style_of") or None}
+           "style_of": body.get("style_of") or None,
+           "request_id": clean_id(body.get("request_id"))}
     for b in body.get("blocks") or []:
         bid = str(b.get("id") or "")
         if bid and bid != "?":
@@ -390,7 +407,8 @@ class Handler(BaseHTTPRequestHandler):
             d = job.to_dict(self._base())
             # A readable answer that Unity prints in its Console, so the link can be checked (e.g. with --mock)
             ids = [t["id"] for t in job.types]
-            d["reply"] = (f"genserver got the prompt {job.req['prompt']!r}: job {job.id}, mode {job.req['mode']}, "
+            d["reply"] = (f"genserver got message {job.req['request_id']} with the prompt {job.req['prompt']!r}: "
+                          f"job {job.id}, mode {job.req['mode']}, "
                           f"{len(ids)} object type(s): {', '.join(ids)}"
                           + (" (mock: fake objects, no AI)" if job.req["mode"] in ("mock", "mock_glb") else ""))
             log(f"[{job.id}] reply to {self.client_address[0]}: {d['reply']}")
@@ -405,6 +423,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = reachable from other devices on the network")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where files, plans and logs go")
+    ap.add_argument("--layout-out", default=None, help="layout mode pictures (default: <out>/layout)")
     ap.add_argument("--default-mode", default=None, choices=pipeline.MODES,
                     help="mode when a request names none (default: photoreal with --gpu, else claude)")
     ap.add_argument("--mock", action="store_true", help="answer every request with the mock generator")

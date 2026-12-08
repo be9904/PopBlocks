@@ -35,6 +35,7 @@
 |---|---|---|---|
 | `claude` (main) | Claude API key (`ANTHROPIC_API_KEY`), internet | shape program `.json` + same mesh as `.glb` | about 20 to 60 s per scene, objects arrive one by one (not measured with the API yet) |
 | `photoreal` (also accepted: `flux_trellis`) | Linux + NVIDIA GPU (about 19 GB), FLUX / TRELLIS packages from `setup_trellis.sh`, Claude API key (without it: template prompts, no art direction or photo check) | textured `.glb` + object photo + concept photo of the space | about 5 to 7 min for 8 types (estimate from the blockstage benchmark: TRELLIS 14 to 38 s per object, FLUX about 1 s per image, plus model loading and Claude calls) |
+| `layout` (also accepted: `flux_layout`) | Linux + NVIDIA GPU, FLUX / TRELLIS packages from `setup_trellis.sh`; Claude key optional (without it the labels come from the block roles) | textured `.glb` per block type, plus `layout` (the board drawn as a gray board with one coloured box per block) and `scene` (FLUX photo of the space made from that drawing) in `scene_files` | not measured yet; about 1 scene photo + 1 picture per type (FLUX) + TRELLIS per type. See `python/genserver/layout_scene.py`; `python3 layout_scene.py --demo` draws an example layout without a GPU |
 | `mock` | nothing | shape program `.json` + `.glb` | 1 s per object (`--mock-delay`) |
 | `mock_glb` | glTFast in Unity | `.glb` sized like TRELLIS output | 1 s per object |
 

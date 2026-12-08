@@ -12,7 +12,7 @@
 // The bar also shows the generation progress, also while it is closed.
 //
 // If the scene has no GenerationClient, one is added with the pop-up roles of the final 8 blocks,
-// photoreal mode (FLUX + TRELLIS on the GPU server) and a 2.8 m height limit.
+// layout mode (FLUX photo of the space from the board layout + TRELLIS on the GPU server) and a 2.8 m height limit.
 // Where the prompt goes: Generation Client > Server Url in the Inspector (the one place to set it).
 // With an SSH tunnel: http://127.0.0.1:<the tunnel's local port>, e.g. ssh -N -L 64123:<container IP>:8765 user@server.
 // The "server" field in the bar edits the same value during Play (Play-mode changes are not kept by Unity).
@@ -52,7 +52,8 @@ public class PromptBar : MonoBehaviour
 
     const string FieldName = "PopBlocksPromptField";
     const string ServerFieldName = "PopBlocksServerField";
-    static readonly string[] ModeNames = { "photoreal", "claude", "mock", "mock_glb" };
+    // Same order as GenerationClient.Mode (the toolbar index is the enum value)
+    static readonly string[] ModeNames = { "photoreal", "claude", "mock", "mock_glb", "layout" };
 
     bool open;
     bool focusPending;
@@ -78,7 +79,7 @@ public class PromptBar : MonoBehaviour
             client = gameObject.AddComponent<GenerationClient>();
             client.receiver = receiver;
             client.spawner = FindFirstObjectByType<BlockBoardSpawner>();
-            client.mode = GenerationClient.Mode.photoreal;
+            client.mode = GenerationClient.Mode.layout;
             client.maxHeight = maxHeight;
             client.roles = PopupRoles();
         }
@@ -120,7 +121,11 @@ public class PromptBar : MonoBehaviour
     }
 
     // ---- Console log of the results (sending and the server's answers are logged by GenerationClient)
-    void OnObjectReady(string id, GameObject template) { Debug.Log("[Prompt] object ready: " + id); }
+    void OnObjectReady(string id, GameObject template)
+    {
+        var made = template != null ? template.GetComponent<GeneratedObjectInfo>() : null;
+        Debug.Log("[Prompt] object ready: " + id + (made != null ? "  (message " + made.messageId + ", " + made.file + ")" : ""));
+    }
     void OnFinished(string jobId) { Debug.Log("[Prompt] job " + jobId + " finished: " + client.Status); }
 
     void OnDestroy()
@@ -269,7 +274,7 @@ public class PromptBar : MonoBehaviour
         GUILayout.BeginHorizontal();
         if (client != null)
         {
-            client.mode = (GenerationClient.Mode)GUILayout.Toolbar((int)client.mode, ModeNames, GUILayout.Width(330f));
+            client.mode = (GenerationClient.Mode)GUILayout.Toolbar((int)client.mode, ModeNames, GUILayout.Width(400f));
             if (GUILayout.Button("Clear objects", GUILayout.Width(100f))) client.ClearGenerated();
             GUILayout.Space(10f);
             GUILayout.Label("server", small, GUILayout.Width(42f));
@@ -279,7 +284,8 @@ public class PromptBar : MonoBehaviour
         else GUILayout.Label("<color=#FF8080>No GenerationClient in the scene</color>", small);
         GUILayout.EndHorizontal();
 
-        if (client != null && (client.mode == GenerationClient.Mode.photoreal || client.mode == GenerationClient.Mode.mock_glb)
+        if (client != null && (client.mode == GenerationClient.Mode.photoreal || client.mode == GenerationClient.Mode.mock_glb ||
+                               client.mode == GenerationClient.Mode.layout)
             && !GlbObjectLoader.IsAvailable)
             GUILayout.Label("<color=#FFD24D>glTFast is not installed, so .glb objects cannot be shown. Package Manager > + > " +
                             "Add package by name > com.unity.cloud.gltfast</color>", small);
@@ -320,7 +326,9 @@ public class PromptBar : MonoBehaviour
             else if (o.status == "running" && working == null)
                 working = o.id + " " + (string.IsNullOrEmpty(o.label) ? o.role : o.label) + (string.IsNullOrEmpty(o.stage) ? "" : ": " + o.stage);
         }
-        sb.Append(client.mode).Append("   \"").Append(client.CurrentPrompt).Append("\"   ");
+        sb.Append(client.mode).Append("   \"").Append(client.CurrentPrompt).Append("\"");
+        if (!string.IsNullOrEmpty(client.CurrentMessageId)) sb.Append("   [").Append(client.CurrentMessageId).Append("]");
+        sb.Append("   ");
         if (client.IsBusy) sb.Append("<color=#FFD24D>generating</color>  ");
         sb.Append(ready).Append(" / ").Append(total).Append(" ready");
         if (failed > 0) sb.Append("   <color=#FF8080>").Append(failed).Append(" failed</color>");

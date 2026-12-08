@@ -10,7 +10,7 @@
 //  - BlockBoard: BlockBoardReceiver listening on Wi-Fi (UDP 5005, Log Events on → Console),
 //    BoardStatusHud (connection + last events on screen, F1), BoardDebugWindow (signal details + 6x4 grid, L),
 //    DualSenseSupport (PS5 controller extras), PromptBar (Enter: type a prompt) + GenerationClient
-//    (photoreal objects from python/genserver, final 8 pop-up roles, 2.8 m height limit),
+//    (layout mode: objects from a FLUX photo of the board layout, final 8 pop-up roles, 2.8 m height limit),
 //    BlockBoardReplay (off; for tests without a board).
 //  - BoardArea: grid and labels on the floor, BlockBoardSpawner (a cube per block until AI objects are set),
 //    SpawnedObjectColliders so the player bumps into the objects.
@@ -75,7 +75,7 @@ public static class PopBlocksFpsSceneBuilder
             gen = Undo.AddComponent<GenerationClient>(go);
             gen.receiver = receiver;
             gen.spawner = Object.FindFirstObjectByType<BlockBoardSpawner>();
-            gen.mode = GenerationClient.Mode.photoreal;
+            gen.mode = GenerationClient.Mode.layout;
             gen.maxHeight = 2.8f;
             gen.roles = PromptBar.PopupRoles();
             EditorUtility.SetDirty(gen);
@@ -168,7 +168,7 @@ public static class PopBlocksFpsSceneBuilder
         var gen = boardGo.AddComponent<GenerationClient>();
         gen.receiver = receiver;
         gen.spawner = spawner;
-        gen.mode = GenerationClient.Mode.photoreal;
+        gen.mode = GenerationClient.Mode.layout;
         gen.maxHeight = 2.8f;
         gen.roles = PromptBar.PopupRoles();
         var promptBar = boardGo.AddComponent<PromptBar>();
