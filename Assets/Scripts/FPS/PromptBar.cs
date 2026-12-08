@@ -20,8 +20,9 @@
 // photoreal and mock_glb objects are .glb meshes and need glTFast (com.unity.cloud.gltfast) to show.
 //
 // While the bar is open IsTyping is true; the player, the L / F1 keys and other shortcuts ignore the keyboard.
-// Every step is logged to the Console ([Prompt] sending / accepted by the server as job ... / object ready / done),
-// so the link to the server can be checked without an API key: start the server with --mock.
+// The Console shows each step: GenerationClient prints what is sent and what the server answers
+// ([Generation] server: genserver got the prompt ...), this bar adds [Prompt] object ready / job finished.
+// To check the link without an API key, start the server with --mock.
 
 using System.Collections.Generic;
 using System.Text;
@@ -105,10 +106,8 @@ public class PromptBar : MonoBehaviour
     void OnEnable()
     {
         if (client == null) return;
-        client.Started += OnStarted;
         client.ObjectReady += OnObjectReady;
         client.Finished += OnFinished;
-        client.Failed += OnFailed;
     }
 
     void OnDisable()
@@ -116,18 +115,13 @@ public class PromptBar : MonoBehaviour
         if (open) Close(false);
         ScreenUi.Clear(this);
         if (client == null) return;
-        client.Started -= OnStarted;
         client.ObjectReady -= OnObjectReady;
         client.Finished -= OnFinished;
-        client.Failed -= OnFailed;
     }
 
-    // ---- Console log of each step, to check the link to python/genserver
-    string loggedJob;
-    void OnStarted(string p) { Debug.Log("[Prompt] sending to " + client.serverUrl + " (mode " + client.mode + "): " + p); }
+    // ---- Console log of the results (sending and the server's answers are logged by GenerationClient)
     void OnObjectReady(string id, GameObject template) { Debug.Log("[Prompt] object ready: " + id); }
     void OnFinished(string jobId) { Debug.Log("[Prompt] job " + jobId + " finished: " + client.Status); }
-    void OnFailed(string message) { Debug.LogWarning("[Prompt] failed: " + message); }
 
     void OnDestroy()
     {
@@ -136,11 +130,6 @@ public class PromptBar : MonoBehaviour
 
     void Update()
     {
-        if (client != null && !string.IsNullOrEmpty(client.LastJobId) && client.LastJobId != loggedJob)
-        {
-            loggedJob = client.LastJobId;
-            Debug.Log("[Prompt] the server accepted the prompt as job " + loggedJob);
-        }
         if (openRequested)
         {
             openRequested = false;

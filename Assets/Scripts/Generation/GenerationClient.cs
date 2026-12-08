@@ -86,6 +86,10 @@ public class GenerationClient : MonoBehaviour
     [Tooltip("Optional: gets the floor colour of the generated scene")]
     public Renderer floorRenderer;
 
+    [Header("Debug")]
+    [Tooltip("Print the server's answers to the Console: its reply to a prompt and each progress message")]
+    public bool logServerMessages = true;
+
     [Header("Timing")]
     public float pollInterval = 1f;
     public int requestTimeoutSeconds = 15;
@@ -343,6 +347,7 @@ public class GenerationClient : MonoBehaviour
     {
         string prompt = CurrentPrompt;
         Status = "sending request";
+        if (logServerMessages) Debug.Log("[Generation] sending prompt to " + ServerBaseUrl + "/jobs (mode " + mode + "): " + prompt);
         if (Started != null) Started(prompt);
         string baseUrl = ServerBaseUrl;
 
@@ -353,7 +358,10 @@ public class GenerationClient : MonoBehaviour
             req.downloadHandler = new DownloadHandlerBuffer();
             req.SetRequestHeader("Content-Type", "application/json");
             req.timeout = requestTimeoutSeconds;
-            yield return req.SendWebRequest();
+            string sendError;
+            var op = Send(req, out sendError);
+            if (op == null) { Fail(sendError, gen); yield break; }
+            yield return op;
             if (gen != generation) yield break;
             if (req.result == UnityWebRequest.Result.ProtocolError)
             {
@@ -365,11 +373,17 @@ public class GenerationClient : MonoBehaviour
                 Fail("server not reachable at " + baseUrl + " (" + req.error + "). Is genserver.py running?", gen);
                 yield break;
             }
-            jobId = PopJson.Str(PopJson.Parse(req.downloadHandler.text), "job_id");
+            object accepted = PopJson.Parse(req.downloadHandler.text);
+            jobId = PopJson.Str(accepted, "job_id");
+            string reply = PopJson.Str(accepted, "reply", "");
+            if (string.IsNullOrEmpty(reply)) reply = "job " + jobId + " accepted";   // older genserver without "reply"
+            Status = reply;
+            if (logServerMessages) Debug.Log("[Generation] server: " + reply);
         }
         LastJobId = jobId;
         if (styleJobId == null) styleJobId = jobId;
         var handled = new HashSet<string>();
+        string lastServerMessage = null;
 
         while (true)
         {
@@ -377,7 +391,10 @@ public class GenerationClient : MonoBehaviour
             using (var req = UnityWebRequest.Get(baseUrl + "/jobs/" + jobId))
             {
                 req.timeout = requestTimeoutSeconds;
-                yield return req.SendWebRequest();
+                string sendError;
+                var op = Send(req, out sendError);
+                if (op == null) { Fail(sendError, gen); yield break; }
+                yield return op;
                 if (gen != generation) yield break;
                 if (req.result == UnityWebRequest.Result.Success)
                 {
@@ -390,6 +407,11 @@ public class GenerationClient : MonoBehaviour
             {
                 ApplyScene(job);
                 Status = PopJson.Str(job, "message", "");
+                if (logServerMessages && !string.IsNullOrEmpty(Status) && Status != lastServerMessage)
+                {
+                    lastServerMessage = Status;
+                    Debug.Log("[Generation] server (" + jobId + "): " + Status);
+                }
                 foreach (object o in PopJson.List(job, "objects") ?? new List<object>())
                 {
                     var info = UpdateInfo(o);
@@ -517,9 +539,29 @@ public class GenerationClient : MonoBehaviour
         using (var req = UnityWebRequest.Get(url))
         {
             req.timeout = Math.Max(requestTimeoutSeconds, 60);
-            yield return req.SendWebRequest();
+            string sendError;
+            var op = Send(req, out sendError);
+            if (op == null) { done(null, sendError); yield break; }
+            yield return op;
             if (req.result != UnityWebRequest.Result.Success) done(null, "download failed: " + req.error + " (" + url + ")");
             else done(req.downloadHandler.data, null);
+        }
+    }
+
+    const string InsecureHttpHint =
+        "Unity blocks plain http:// requests in this project. Edit > Project Settings > Player > Other Settings > " +
+        "Configuration > Allow downloads over HTTP > Always allowed (genserver and the SSH tunnel use http://)";
+
+    // SendWebRequest throws (instead of failing the request) when the project does not allow plain http://.
+    // Catching it here turns the crash into a readable status and Console message.
+    static UnityWebRequestAsyncOperation Send(UnityWebRequest req, out string error)
+    {
+        error = null;
+        try { return req.SendWebRequest(); }
+        catch (InvalidOperationException e)
+        {
+            error = e.Message.IndexOf("Insecure", StringComparison.OrdinalIgnoreCase) >= 0 ? InsecureHttpHint : e.Message;
+            return null;
         }
     }
 

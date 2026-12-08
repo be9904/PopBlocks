@@ -11,7 +11,7 @@ Standard library only (Python 3.8+). See docs/PIPELINE.md for the protocol.
 
 Endpoints (JSON):
   GET  /health          server info and which modes work on this machine
-  POST /jobs            start a generation job          -> {"job_id": "j0001", ...}
+  POST /jobs            start a generation job          -> {"job_id": "j0001", "reply": "genserver got the prompt ...", ...}
   GET  /jobs/<id>       job status + one entry per object (poll this about once a second)
   GET  /jobs            the 20 most recent jobs
   GET  /files/<name>    a generated file (.json shape program, .glb mesh, .png image)
@@ -364,7 +364,14 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
             job = self.srv.submit(body)
-            return self._send(200, job.to_dict(self._base()))
+            d = job.to_dict(self._base())
+            # A readable answer that Unity prints in its Console, so the link can be checked (e.g. with --mock)
+            ids = [t["id"] for t in job.types]
+            d["reply"] = (f"genserver got the prompt {job.req['prompt']!r}: job {job.id}, mode {job.req['mode']}, "
+                          f"{len(ids)} object type(s): {', '.join(ids)}"
+                          + (" (mock: fake objects, no AI)" if job.req["mode"] in ("mock", "mock_glb") else ""))
+            log(f"[{job.id}] reply to {self.client_address[0]}: {d['reply']}")
+            return self._send(200, d)
         except (ValueError, KeyError, TypeError) as e:
             return self._send(400, {"error": str(e)})
 
