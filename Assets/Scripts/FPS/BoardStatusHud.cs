@@ -1,0 +1,159 @@
+// BoardStatusHud.cs
+// Small panel at the top-left of the Game view for the desktop scene: is the board connected,
+// the last few block events, and the controls. F1 hides or shows it.
+// The Console log itself comes from BlockBoardReceiver (Log Events, Log Raw Messages).
+// If no board message arrives within hintAfterSeconds, a checklist is printed to the Console once.
+// L opens the detailed BoardDebugWindow (added by itself when the scene has none: autoAddDebugWindow).
+
+using System.Collections.Generic;
+using System.Text;
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.DualShock;
+#endif
+
+public class BoardStatusHud : MonoBehaviour
+{
+    [Tooltip("Empty = the BlockBoardReceiver on this GameObject, then the first one in the scene")]
+    public BlockBoardReceiver receiver;
+
+    public bool show = true;
+
+    [Tooltip("How many recent events the panel lists")]
+    public int maxLines = 6;
+
+    [Tooltip("Print a checklist to the Console if no board message arrives within this many seconds (0 = never)")]
+    public float hintAfterSeconds = 10f;
+
+    [Tooltip("List the keyboard / gamepad controls under the status")]
+    public bool showControls = true;
+
+    [Tooltip("Empty = the first FirstPersonController in the scene (for the jump / L3 settings shown)")]
+    public FirstPersonController player;
+
+    [Tooltip("Add BoardDebugWindow (L key) when the scene has none")]
+    public bool autoAddDebugWindow = true;
+
+    readonly List<string> lines = new List<string>();
+    readonly StringBuilder sb = new StringBuilder();
+    bool everConnected;
+    bool hinted;
+    float startTime;
+    GUIStyle style;
+
+    void OnEnable()
+    {
+        if (receiver == null) receiver = GetComponent<BlockBoardReceiver>();
+        if (receiver == null) receiver = FindFirstObjectByType<BlockBoardReceiver>();
+        if (player == null) player = FindFirstObjectByType<FirstPersonController>();
+        if (autoAddDebugWindow && FindFirstObjectByType<BoardDebugWindow>() == null)
+            gameObject.AddComponent<BoardDebugWindow>();
+        startTime = Time.unscaledTime;
+        if (receiver == null) return;
+        receiver.BlockPlaced += OnPlaced;
+        receiver.BlockRemoved += OnRemoved;
+        receiver.UnknownBlock += OnUnknown;
+        receiver.ConnectionChanged += OnConnection;
+    }
+
+    void OnDisable()
+    {
+        if (receiver == null) return;
+        receiver.BlockPlaced -= OnPlaced;
+        receiver.BlockRemoved -= OnRemoved;
+        receiver.UnknownBlock -= OnUnknown;
+        receiver.ConnectionChanged -= OnConnection;
+    }
+
+    void OnPlaced(BlockEvent e) { Add("placed  " + e.cell + "  " + e.id + Mv(e.mv)); }
+    void OnRemoved(BlockEvent e) { Add("removed " + e.cell + "  " + e.id); }
+    void OnUnknown(BlockEvent e) { Add("unknown " + e.cell + Mv(e.mv) + "  (not in the BLOCKS table)"); }
+
+    void OnConnection(bool connected)
+    {
+        if (connected) everConnected = true;
+        Add(connected ? "board connected" : "board disconnected");
+    }
+
+    static string Mv(int mv) { return mv >= 0 ? "  " + mv + " mV" : ""; }
+
+    void Add(string s)
+    {
+        lines.Add(Time.time.ToString("0.0") + "s  " + s);
+        while (lines.Count > Mathf.Max(1, maxLines)) lines.RemoveAt(0);
+    }
+
+    void Update()
+    {
+#if ENABLE_INPUT_SYSTEM
+        if (Keyboard.current != null && Keyboard.current.f1Key.wasPressedThisFrame) show = !show;
+#else
+        if (Input.GetKeyDown(KeyCode.F1)) show = !show;
+#endif
+        if (!hinted && hintAfterSeconds > 0f && receiver != null && receiver.useNetwork && !everConnected
+            && Time.unscaledTime - startTime > hintAfterSeconds)
+        {
+            hinted = true;
+            Debug.LogWarning("[BlockBoard] No message from the board after " + hintAfterSeconds + " s. Check:\n" +
+                "1) The ESP32 serial monitor shows 'Wi-Fi 연결됨' with an IP address.\n" +
+                "2) This PC is on the same Wi-Fi / hotspot as the ESP32.\n" +
+                "3) Windows Firewall allows Unity Editor on Private and Public networks.\n" +
+                "4) udp_monitor.py or another Unity window is not using UDP port " + receiver.listenPort + ".\n" +
+                "5) Still nothing: put the ESP32 IP in BlockBoard > Block Board Receiver > Esp Address.");
+        }
+    }
+
+    void AppendControls()
+    {
+        bool jump = player == null || player.enableJump;
+        sb.Append("\n\nClick: capture mouse   Esc: release");
+        sb.Append("\nWASD: walk   Shift (hold): run").Append(jump ? "   Space: jump" : "")
+          .Append("   Mouse: look   Backspace: back to start");
+#if ENABLE_INPUT_SYSTEM
+        Gamepad gp = Gamepad.current;
+        if (gp != null)
+        {
+            bool ps = gp is DualShockGamepad;
+            bool l3Toggle = player == null || player.l3RunToggle;
+            sb.Append("\nGamepad: ").Append(gp.displayName)
+              .Append("\n  L-stick: walk   L3 ").Append(l3Toggle ? "(click)" : "(hold)").Append(": run")
+              .Append(jump ? (ps ? "   X: jump" : "   A: jump") : "")
+              .Append("   R-stick: look   ").Append(ps ? "Create" : "View").Append(": back to start");
+            sb.Append(ps ? "   Touchpad: panel   Options: debug panel" : "   Menu: debug panel");
+        }
+#endif
+    }
+
+    void OnGUI()
+    {
+        if (!show) return;
+        if (style == null)
+        {
+            style = new GUIStyle(GUI.skin.box);
+            style.alignment = TextAnchor.UpperLeft;
+            style.fontSize = 14;
+            style.richText = true;
+            style.wordWrap = true;
+            style.padding = new RectOffset(10, 10, 8, 8);
+            style.normal.textColor = Color.white;
+        }
+
+        sb.Length = 0;
+        if (receiver == null) sb.Append("<color=#ff8080>No BlockBoardReceiver in the scene</color>");
+        else if (!receiver.useNetwork) sb.Append("<color=#ffd060>Network off</color> (replay or mouse input)");
+        else if (receiver.IsConnected)
+            sb.Append("<color=#80ff80>Board connected</color>  ").Append(receiver.BoardId).Append("  ").Append(receiver.LastSender);
+        else sb.Append("<color=#ffd060>Waiting for the board</color> on UDP ").Append(receiver.listenPort);
+
+        if (receiver != null) sb.Append("\nBlocks on the board: ").Append(receiver.GetAllBlocks().Count);
+        foreach (string l in lines) sb.Append('\n').Append(l);
+        if (showControls) AppendControls();
+        sb.Append("\nF1: hide this panel   L: board debug panel");
+
+        var content = new GUIContent(sb.ToString());
+        const float width = 420f;
+        float height = style.CalcHeight(content, width);
+        GUI.Box(new Rect(10f, 10f, width, height), content, style);
+    }
+}

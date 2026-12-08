@@ -52,6 +52,9 @@ public class BlockBoardArea : MonoBehaviour
 
     public bool placeOnStart = true;
 
+    [Tooltip("Press R to place the area in front of the user again. Off in the FPS scene, where the room is fixed")]
+    public bool replaceWithRKey = true;
+
     [Header("Look")]
     public bool showGrid = true;
     public bool showLabels = true;
@@ -95,7 +98,7 @@ public class BlockBoardArea : MonoBehaviour
     void Update()
     {
 #if ENABLE_INPUT_SYSTEM
-        if (Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame) PlaceInFrontOfUser();
+        if (replaceWithRKey && Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame) PlaceInFrontOfUser();
 #endif
     }
 

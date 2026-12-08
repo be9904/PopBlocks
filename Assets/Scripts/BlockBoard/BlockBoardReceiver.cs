@@ -104,6 +104,13 @@ public class BlockBoardReceiver : MonoBehaviour
     public bool IsConnected { get; private set; }
     public string LastSender { get; private set; }
 
+    /// <summary>Messages received so far (board, USB bridge or replay), duplicates included. For debug displays.</summary>
+    public int MessageCount { get; private set; }
+    /// <summary>Time.unscaledTime of the last message received; negative = none yet.</summary>
+    public float LastMessageTime { get; private set; } = -1f;
+    /// <summary>The last message as received (JSON text).</summary>
+    public string LastMessageJson { get; private set; }
+
     string[,] grid;
     UdpClient client;
     Thread thread;
@@ -335,6 +342,9 @@ public class BlockBoardReceiver : MonoBehaviour
     void Handle(string json, string from)
     {
         if (logRawMessages) Debug.Log("[BlockBoard] " + from + " " + json);
+        MessageCount++;
+        LastMessageTime = Time.unscaledTime;
+        LastMessageJson = json;
 
         BoardMessage m;
         try { m = JsonUtility.FromJson<BoardMessage>(json); }
@@ -424,7 +434,7 @@ public class BlockBoardReceiver : MonoBehaviour
         }
         else if (id != "")
         {
-            if (logEvents) Debug.Log("[BlockBoard] placed  " + CellName(row, col) + " " + id);
+            if (logEvents) Debug.Log("[BlockBoard] placed  " + CellName(row, col) + " " + id + (mv >= 0 ? " (" + mv + " mV)" : ""));
             Raise(BlockPlaced, MakeEvent(row, col, id, mv));
         }
     }
