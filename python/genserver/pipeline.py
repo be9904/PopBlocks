@@ -264,7 +264,7 @@ def gpu_env(ctx):
     if not ctx.gpu:
         raise GenError("photoreal needs a GPU: start genserver with --gpu 0 on the GPU machine")
     if not os.path.isfile(ctx.trellis_python):
-        raise GenError(f"TRELLIS venv python not found: {ctx.trellis_python} (see blockstage/models/setup_trellis.sh)")
+        raise GenError(f"FLUX / TRELLIS python not found: {ctx.trellis_python} (see blockstage/models/setup_trellis.sh)")
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ctx.gpu
     return env

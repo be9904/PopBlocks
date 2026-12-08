@@ -1,8 +1,9 @@
 """Text -> image with FLUX.2 klein 4B: scene concept photos and single-object product shots.
 
-Run with the TRELLIS venv (it has torch + diffusers, see blockstage/bench/run_klein.py):
+Run with the Python that blockstage/models/setup_trellis.sh installed into (torch + diffusers),
+for example python3 inside the Docker container, or ../blockstage/models/.venv/bin/python if you made a venv:
 
-  CUDA_VISIBLE_DEVICES=0 ../blockstage/models/.venv/bin/python flux_image.py --jobs jobs.json
+  CUDA_VISIBLE_DEVICES=0 python3 flux_image.py --jobs jobs.json
       jobs.json = [{"prompt": "...", "out": "a.png", "seed": 0,
                     "kind": "object" | "scene",          (default "object")
                     "width": 1024, "height": 1024,       (optional)

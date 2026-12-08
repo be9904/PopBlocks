@@ -1,0 +1,309 @@
+// PromptBar.cs
+// Prompt input for the desktop FPS scene: type what the pop-up space should be while the game runs.
+//
+//   Enter   open the prompt bar (the player stops and the mouse is freed)
+//   Enter   generate (or the Generate button);  Esc  close without generating
+//
+// A prompt goes to BlockBoardReceiver.SubmitPrompt, so every listener gets it (PromptReceived).
+// GenerationClient listens there and asks python/genserver/genserver.py for one object per block type
+// on the board (all 8 types when the board is empty); finished objects replace the cubes on their cells.
+// The bar also shows the generation progress, also while it is closed.
+//
+// If the scene has no GenerationClient, one is added with the pop-up roles of the final 8 blocks,
+// photoreal mode (FLUX + TRELLIS on the GPU server) and a 2.8 m height limit.
+// The server is reached at GenerationClient.serverUrl (http://127.0.0.1:8765 through the SSH tunnel).
+// photoreal and mock_glb objects are .glb meshes and need glTFast (com.unity.cloud.gltfast) to show.
+//
+// While the bar is open IsTyping is true; the player, the L / F1 keys and other shortcuts ignore the keyboard.
+
+using System.Collections.Generic;
+using System.Text;
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+public class PromptBar : MonoBehaviour
+{
+    /// <summary>True while the prompt bar is open (keyboard belongs to the text field).</summary>
+    public static bool IsTyping { get; private set; }
+
+    [Tooltip("Empty = the first BlockBoardReceiver in the scene")]
+    public BlockBoardReceiver receiver;
+    [Tooltip("Empty = the first GenerationClient in the scene; added if there is none")]
+    public GenerationClient client;
+    [Tooltip("Empty = the first FirstPersonController in the scene (stopped while typing)")]
+    public FirstPersonController player;
+
+    [Tooltip("Text in the field when the bar opens the first time")]
+    public string prompt = "";
+    [Tooltip("Add a GenerationClient (final 8 pop-up roles, photoreal) when the scene has none")]
+    public bool autoAddGenerationClient = true;
+    [Tooltip("Tallest object the AI may make (m), for an added GenerationClient")]
+    public float maxHeight = 2.8f;
+
+    const string FieldName = "PopBlocksPromptField";
+    static readonly string[] ModeNames = { "photoreal", "claude", "mock", "mock_glb" };
+
+    bool open;
+    bool focusPending;
+    bool generateClicked;
+    float openedAt;
+    readonly List<string> history = new List<string>();
+    readonly StringBuilder sb = new StringBuilder();
+    GUIStyle field, label, small, panel, hint;
+    Texture2D panelBg;
+    Font font;
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void ResetStatics() { IsTyping = false; }   // in case Play stopped while typing
+
+    void Awake()
+    {
+        if (receiver == null) receiver = FindFirstObjectByType<BlockBoardReceiver>();
+        if (player == null) player = FindFirstObjectByType<FirstPersonController>();
+        if (client == null) client = FindFirstObjectByType<GenerationClient>();
+        if (client == null && autoAddGenerationClient)
+        {
+            client = gameObject.AddComponent<GenerationClient>();
+            client.receiver = receiver;
+            client.spawner = FindFirstObjectByType<BlockBoardSpawner>();
+            client.mode = GenerationClient.Mode.photoreal;
+            client.maxHeight = maxHeight;
+            client.roles = PopupRoles();
+        }
+    }
+
+    /// <summary>What the final 8 blocks stand for in the pop-up store (hints for the AI).</summary>
+    public static List<GenerationClient.BlockRole> PopupRoles()
+    {
+        return new List<GenerationClient.BlockRole>
+        {
+            new GenerationClient.BlockRole("R6k8", "counter"),
+            new GenerationClient.BlockRole("R15k", "plant"),
+            new GenerationClient.BlockRole("R3k3", "lamp"),
+            new GenerationClient.BlockRole("R4k7", "shelf"),
+            new GenerationClient.BlockRole("R10k", "display figure"),
+            new GenerationClient.BlockRole("R22k", "display table"),
+            new GenerationClient.BlockRole("R47k", "seating"),
+            new GenerationClient.BlockRole("R100k", "photo spot"),
+        };
+    }
+
+    void OnDisable()
+    {
+        if (open) Close(false);
+    }
+
+    void OnDestroy()
+    {
+        if (panelBg != null) Destroy(panelBg);
+    }
+
+    void Update()
+    {
+        if (open) return;
+#if ENABLE_INPUT_SYSTEM
+        Keyboard k = Keyboard.current;
+        if (k != null && (k.enterKey.wasPressedThisFrame || k.numpadEnterKey.wasPressedThisFrame)) Open();
+#else
+        if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter)) Open();
+#endif
+    }
+
+    // ------------------------------------------------------------ open / close / submit
+
+    public void Open()
+    {
+        if (open) return;
+        open = true;
+        IsTyping = true;
+        focusPending = true;
+        openedAt = Time.unscaledTime;
+        if (player != null)
+        {
+            player.InputEnabled = false;
+            player.SetCursorLocked(false);
+        }
+#if ENABLE_INPUT_SYSTEM
+        if (Keyboard.current != null) Keyboard.current.SetIMEEnabled(true);   // Korean and other IME input in the field
+#endif
+    }
+
+    public void Close(bool submit)
+    {
+        if (!open) return;
+        if (submit) Submit(prompt);
+        open = false;
+        IsTyping = false;
+        GUIUtility.keyboardControl = 0;
+        if (player != null)
+        {
+            player.InputEnabled = true;
+            player.SetCursorLocked(true);
+        }
+    }
+
+    /// <summary>Sends a prompt as if it was typed in the bar.</summary>
+    public void Submit(string text)
+    {
+        text = (text ?? "").Trim();
+        if (text.Length == 0) return;
+        history.Add(text);
+        if (history.Count > 5) history.RemoveAt(0);
+        Debug.Log("[Prompt] " + text);
+
+        bool handledByClient = client != null && client.generateOnPrompt && receiver != null;
+        if (receiver != null) receiver.SubmitPrompt(text, "user");
+        if (!handledByClient && client != null) client.Generate(text);
+        if (client == null) Debug.LogWarning("[Prompt] No GenerationClient in the scene, so nothing is generated.");
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    void OnGUI()
+    {
+        SetupStyles();
+        float w = Mathf.Min(900f, Screen.width - 40f);
+        float x = (Screen.width - w) * 0.5f;
+
+        if (!open)
+        {
+            string closedStatus = StatusLine();
+            string text = (closedStatus.Length > 0 ? closedStatus + "\n" : "") + "<b>Enter</b>: type a prompt";
+            var content = new GUIContent(text);
+            float h = hint.CalcHeight(content, w);
+            GUI.Box(new Rect(x, Screen.height - h - 16f, w, h), content, hint);
+            return;
+        }
+
+        // keys first, before the text field uses them
+        Event e = Event.current;
+        if (e.type == EventType.KeyDown)
+        {
+            if ((e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter) && Time.unscaledTime - openedAt > 0.2f)
+            {
+                e.Use();
+                Close(true);
+                return;
+            }
+            if (e.keyCode == KeyCode.Escape)
+            {
+                e.Use();
+                Close(false);
+                return;
+            }
+        }
+
+        GUILayout.BeginArea(new Rect(x, 0f, w, Screen.height - 16f));
+        GUILayout.FlexibleSpace();
+        GUILayout.BeginVertical(panel);
+
+        GUILayout.Label("<b>Prompt</b>   describe the pop-up space, e.g. \"cozy book cafe with warm wood and plants\"", small);
+        GUILayout.BeginHorizontal();
+        GUI.SetNextControlName(FieldName);
+        prompt = GUILayout.TextField(prompt ?? "", 300, field, GUILayout.Height(36f));
+        if (GUILayout.Button("Generate", GUILayout.Width(110f), GUILayout.Height(36f))) generateClicked = true;
+        GUILayout.EndHorizontal();
+        if (focusPending)
+        {
+            GUI.FocusControl(FieldName);
+            focusPending = false;
+        }
+
+        GUILayout.BeginHorizontal();
+        if (client != null)
+        {
+            client.mode = (GenerationClient.Mode)GUILayout.Toolbar((int)client.mode, ModeNames, GUILayout.Width(380f));
+            if (GUILayout.Button("Clear objects", GUILayout.Width(110f))) client.ClearGenerated();
+            GUILayout.Label("server " + client.serverUrl, small);
+        }
+        else GUILayout.Label("<color=#FF8080>No GenerationClient in the scene</color>", small);
+        GUILayout.FlexibleSpace();
+        GUILayout.Label("Enter: generate   Esc: cancel", small);
+        GUILayout.EndHorizontal();
+
+        if (client != null && (client.mode == GenerationClient.Mode.photoreal || client.mode == GenerationClient.Mode.mock_glb)
+            && !GlbObjectLoader.IsAvailable)
+            GUILayout.Label("<color=#FFD24D>glTFast is not installed, so .glb objects cannot be shown. Package Manager > + > " +
+                            "Add package by name > com.unity.cloud.gltfast</color>", small);
+
+        string status = StatusLine();
+        if (status.Length > 0) GUILayout.Label(status, label);
+        if (history.Count > 0) GUILayout.Label("recent: " + string.Join("  |  ", history.ToArray()), small);
+
+        GUILayout.EndVertical();
+        GUILayout.EndArea();
+
+        if (generateClicked)
+        {
+            generateClicked = false;
+            Close(true);
+        }
+    }
+
+    // "photoreal  'cozy book cafe'  running: 3 / 8 ready  (R4k7 shelf: trellis)"
+    string StatusLine()
+    {
+        if (client == null || string.IsNullOrEmpty(client.CurrentPrompt)) return "";
+        sb.Length = 0;
+        int total = client.Objects.Count, ready = 0, failed = 0;
+        string working = null;
+        foreach (var o in client.Objects)
+        {
+            if (o.status == "loaded") ready++;
+            else if (o.status == "failed") failed++;
+            else if (o.status == "running" && working == null)
+                working = o.id + " " + (string.IsNullOrEmpty(o.label) ? o.role : o.label) + (string.IsNullOrEmpty(o.stage) ? "" : ": " + o.stage);
+        }
+        sb.Append(client.mode).Append("   \"").Append(client.CurrentPrompt).Append("\"   ");
+        if (client.IsBusy) sb.Append("<color=#FFD24D>generating</color>  ");
+        sb.Append(ready).Append(" / ").Append(total).Append(" ready");
+        if (failed > 0) sb.Append("   <color=#FF8080>").Append(failed).Append(" failed</color>");
+        if (working != null) sb.Append("   (").Append(working).Append(")");
+        if (!string.IsNullOrEmpty(client.Status)) sb.Append("\n").Append(client.Status);
+        return sb.ToString();
+    }
+
+    void SetupStyles()
+    {
+        if (field != null) return;
+        try { font = Font.CreateDynamicFontFromOSFont(new[] { "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Segoe UI", "Arial" }, 18); }
+        catch (System.Exception) { font = null; }
+
+        panelBg = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+        panelBg.SetPixel(0, 0, new Color(0.05f, 0.06f, 0.08f, 0.88f));
+        panelBg.Apply();
+
+        panel = new GUIStyle(GUI.skin.box);
+        panel.normal.background = panelBg;
+        panel.border = new RectOffset(0, 0, 0, 0);
+        panel.padding = new RectOffset(14, 14, 10, 12);
+
+        field = new GUIStyle(GUI.skin.textField);
+        field.fontSize = 18;
+        field.alignment = TextAnchor.MiddleLeft;
+        field.padding = new RectOffset(10, 10, 6, 6);
+        if (font != null) field.font = font;
+
+        label = new GUIStyle(GUI.skin.label);
+        label.richText = true;
+        label.fontSize = 14;
+        label.wordWrap = true;
+        label.normal.textColor = new Color(0.93f, 0.93f, 0.93f);
+        if (font != null) label.font = font;
+
+        small = new GUIStyle(label);
+        small.fontSize = 12;
+        small.normal.textColor = new Color(0.70f, 0.70f, 0.70f);
+
+        hint = new GUIStyle(panel);
+        hint.richText = true;
+        hint.wordWrap = true;
+        hint.alignment = TextAnchor.MiddleCenter;
+        hint.fontSize = 13;
+        hint.padding = new RectOffset(12, 12, 6, 6);
+        hint.normal.textColor = new Color(0.85f, 0.85f, 0.85f);
+        if (font != null) hint.font = font;
+    }
+}

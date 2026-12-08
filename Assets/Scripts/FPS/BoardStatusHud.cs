@@ -35,6 +35,9 @@ public class BoardStatusHud : MonoBehaviour
     [Tooltip("Add BoardDebugWindow (L key) when the scene has none")]
     public bool autoAddDebugWindow = true;
 
+    [Tooltip("Add PromptBar (Enter key) when the scene has none")]
+    public bool autoAddPromptBar = true;
+
     readonly List<string> lines = new List<string>();
     readonly StringBuilder sb = new StringBuilder();
     bool everConnected;
@@ -49,6 +52,8 @@ public class BoardStatusHud : MonoBehaviour
         if (player == null) player = FindFirstObjectByType<FirstPersonController>();
         if (autoAddDebugWindow && FindFirstObjectByType<BoardDebugWindow>() == null)
             gameObject.AddComponent<BoardDebugWindow>();
+        if (autoAddPromptBar && FindFirstObjectByType<PromptBar>() == null)
+            gameObject.AddComponent<PromptBar>();
         startTime = Time.unscaledTime;
         if (receiver == null) return;
         receiver.BlockPlaced += OnPlaced;
@@ -87,7 +92,7 @@ public class BoardStatusHud : MonoBehaviour
     void Update()
     {
 #if ENABLE_INPUT_SYSTEM
-        if (Keyboard.current != null && Keyboard.current.f1Key.wasPressedThisFrame) show = !show;
+        if (!PromptBar.IsTyping && Keyboard.current != null && Keyboard.current.f1Key.wasPressedThisFrame) show = !show;
 #else
         if (Input.GetKeyDown(KeyCode.F1)) show = !show;
 #endif
@@ -149,7 +154,7 @@ public class BoardStatusHud : MonoBehaviour
         if (receiver != null) sb.Append("\nBlocks on the board: ").Append(receiver.GetAllBlocks().Count);
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nF1: hide this panel   L: board debug panel");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: board debug panel");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;

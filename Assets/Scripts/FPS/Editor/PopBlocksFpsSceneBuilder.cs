@@ -9,7 +9,8 @@
 //    standing in the entrance aisle in front of R1 and facing R6.
 //  - BlockBoard: BlockBoardReceiver listening on Wi-Fi (UDP 5005, Log Events on → Console),
 //    BoardStatusHud (connection + last events on screen, F1), BoardDebugWindow (signal details + 6x4 grid, L),
-//    DualSenseSupport (PS5 controller extras),
+//    DualSenseSupport (PS5 controller extras), PromptBar (Enter: type a prompt) + GenerationClient
+//    (photoreal objects from python/genserver, final 8 pop-up roles, 2.8 m height limit),
 //    BlockBoardReplay (off; for tests without a board).
 //  - BoardArea: grid and labels on the floor, BlockBoardSpawner (a cube per block until AI objects are set),
 //    SpawnedObjectColliders so the player bumps into the objects.
@@ -117,6 +118,17 @@ public static class PopBlocksFpsSceneBuilder
         area.spawner = spawner;
         areaGo.AddComponent<SpawnedObjectColliders>().spawner = spawner;
 
+        // ---- prompt → AI objects: PromptBar (Enter) sends the prompt, GenerationClient asks genserver.py
+        var gen = boardGo.AddComponent<GenerationClient>();
+        gen.receiver = receiver;
+        gen.spawner = spawner;
+        gen.mode = GenerationClient.Mode.photoreal;
+        gen.maxHeight = 2.8f;
+        gen.roles = PromptBar.PopupRoles();
+        var promptBar = boardGo.AddComponent<PromptBar>();
+        promptBar.receiver = receiver;
+        promptBar.client = gen;
+
         // ---- room
         var roomGo = new GameObject("Room");
         var room = roomGo.AddComponent<PopBlocksRoom>();
@@ -143,6 +155,7 @@ public static class PopBlocksFpsSceneBuilder
         fps.ApplyBody();
         playerGo.transform.SetPositionAndRotation(room.EntrancePoint(), Quaternion.Euler(0f, room.EntranceYaw(), 0f));
         room.player = fps;
+        promptBar.player = fps;
 
         EnsureFolder("Assets/Scenes");
         EditorSceneManager.SaveScene(scene, ScenePath);

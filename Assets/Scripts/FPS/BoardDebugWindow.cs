@@ -7,6 +7,8 @@
 //   Status   CONNECTED  board1  from 172.20.10.3:49152
 //   Packets  1234 total   1.0 per s   last 0.2 s ago
 //   Listen   UDP 5005   ESP address: auto
+//   Gamepad  DualSense Wireless Controller (DualSenseGamepadHID)
+//            L +0.00 +0.98   R +0.00 +0.00   last report 0.01 s ago   buttons: Cross
 //
 //   [   31.4 s] + placed   R5C4  R22k      889 mV  (table 873, diff +16)
 //   [   35.0 s] - removed  R5C4  R22k
@@ -29,6 +31,8 @@ using System.Text;
 using UnityEngine;
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.Controls;
+using UnityEngine.InputSystem.LowLevel;
 #endif
 
 public class BoardDebugWindow : MonoBehaviour
@@ -114,10 +118,10 @@ public class BoardDebugWindow : MonoBehaviour
 #if ENABLE_INPUT_SYSTEM
         Keyboard k = Keyboard.current;
         Gamepad g = Gamepad.current;
-        if (k != null && k.lKey.wasPressedThisFrame) Toggle("L key");
+        if (!PromptBar.IsTyping && k != null && k.lKey.wasPressedThisFrame) Toggle("L key");
         if (g != null && g.startButton.wasPressedThisFrame) Toggle("Options button");
 #else
-        if (Input.GetKeyDown(KeyCode.L)) Toggle("L key");
+        if (!PromptBar.IsTyping && Input.GetKeyDown(KeyCode.L)) Toggle("L key");
 #endif
         // packets per second, measured over the last second
         float now = Time.unscaledTime;
@@ -219,7 +223,7 @@ public class BoardDebugWindow : MonoBehaviour
     {
         // Second way to catch L: IMGUI key events (in case the Input System misses the key).
         Event ev = Event.current;
-        if (ev != null && ev.keyCode == KeyCode.L)
+        if (ev != null && ev.keyCode == KeyCode.L && !PromptBar.IsTyping)
         {
             if (ev.type == EventType.KeyDown && !imguiKeyDown) { imguiKeyDown = true; Toggle("L key"); }
             else if (ev.type == EventType.KeyUp) imguiKeyDown = false;
@@ -248,6 +252,8 @@ public class BoardDebugWindow : MonoBehaviour
         }
 
         GUILayout.Label(StatusText(), mono);
+        string pad = GamepadText();
+        if (pad.Length > 0) GUILayout.Label(pad, mono);
         GUILayout.Space(6f);
 
         if (events.Count == 0) GUILayout.Label("(no block events yet)", dim);
@@ -300,6 +306,45 @@ public class BoardDebugWindow : MonoBehaviour
         else sb.Append("network off (replay or mouse input)");
         return sb.ToString();
     }
+
+    // Live values of the gamepad in use: shows whether its input reaches Unity at all.
+    string GamepadText()
+    {
+#if ENABLE_INPUT_SYSTEM
+        Gamepad gp = Gamepad.current;
+        if (gp == null) return "Gamepad  none connected";
+        sb.Length = 0;
+        sb.Append("Gamepad  ").Append(gp.displayName).Append("  (").Append(gp.layout)
+          .Append(gp.enabled ? ")" : ", <color=#FF7070>DISABLED</color>)");
+        Vector2 l = gp.leftStick.ReadValue(), r = gp.rightStick.ReadValue();
+        sb.Append("\n         L ").Append(Axis(l.x)).Append(' ').Append(Axis(l.y))
+          .Append("   R ").Append(Axis(r.x)).Append(' ').Append(Axis(r.y)).Append("   last report ");
+        if (gp.lastUpdateTime > 0.0)
+        {
+            double ago = InputState.currentTime - gp.lastUpdateTime;
+            sb.Append(ago < 1.0 ? "<color=#7CFC7C>" : "<color=#FFD24D>").Append(ago.ToString("0.00")).Append(" s ago</color>");
+        }
+        else sb.Append("<color=#FF7070>never</color>");
+        sb.Append("\n         buttons: ");
+        int n = 0;
+        ButtonControl[] buttons = {
+            gp.buttonSouth, gp.buttonEast, gp.buttonWest, gp.buttonNorth, gp.leftShoulder, gp.rightShoulder,
+            gp.leftTrigger, gp.rightTrigger, gp.leftStickButton, gp.rightStickButton, gp.startButton, gp.selectButton,
+            gp.dpad.up, gp.dpad.down, gp.dpad.left, gp.dpad.right };
+        for (int i = 0; i < buttons.Length; i++)
+            if (buttons[i] != null && buttons[i].isPressed) { sb.Append(n++ > 0 ? " " : "").Append(ButtonNames[i]); }
+        if (n == 0) sb.Append("-");
+        return sb.ToString();
+#else
+        return "";
+#endif
+    }
+
+    static readonly string[] ButtonNames = {
+        "Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3", "R3", "Options", "Create",
+        "Up", "Down", "Left", "Right" };
+
+    static string Axis(float v) { return v.ToString("+0.00;-0.00;+0.00"); }
 
     void DrawGrid(float width)
     {

@@ -34,7 +34,7 @@
 | Mode | Needs | Output | Typical time (estimate) |
 |---|---|---|---|
 | `claude` (main) | Claude API key (`ANTHROPIC_API_KEY`), internet | shape program `.json` + same mesh as `.glb` | about 20 to 60 s per scene, objects arrive one by one (not measured with the API yet) |
-| `photoreal` (also accepted: `flux_trellis`) | Linux + NVIDIA GPU (about 19 GB), blockstage TRELLIS venv, Claude API key (without it: template prompts, no art direction or photo check) | textured `.glb` + object photo + concept photo of the space | about 5 to 7 min for 8 types (estimate from the blockstage benchmark: TRELLIS 14 to 38 s per object, FLUX about 1 s per image, plus model loading and Claude calls) |
+| `photoreal` (also accepted: `flux_trellis`) | Linux + NVIDIA GPU (about 19 GB), FLUX / TRELLIS packages from `setup_trellis.sh`, Claude API key (without it: template prompts, no art direction or photo check) | textured `.glb` + object photo + concept photo of the space | about 5 to 7 min for 8 types (estimate from the blockstage benchmark: TRELLIS 14 to 38 s per object, FLUX about 1 s per image, plus model loading and Claude calls) |
 | `mock` | nothing | shape program `.json` + `.glb` | 1 s per object (`--mock-delay`) |
 | `mock_glb` | glTFast in Unity | `.glb` sized like TRELLIS output | 1 s per object |
 
@@ -61,7 +61,7 @@ Without an API key, `--claude-backend cli` uses the logged-in `claude` command i
 
 ### Realistic objects into the Unity project (`photoreal`)
 
-1. **GPU machine** (Linux, blockstage TRELLIS venv, see `python/blockstage/README.md`): `export ANTHROPIC_API_KEY=...`, then in `python/genserver` run `python3 genserver.py --gpu 0` (inside `tmux` so it keeps running). `mode photoreal OK` should appear.
+1. **GPU machine** (Linux; FLUX / TRELLIS packages installed with `python/blockstage/models/setup_trellis.sh`, which installs straight into the current Python, for example inside a Docker container; see `python/blockstage/README.md`): `export ANTHROPIC_API_KEY=...`, then in `python/genserver` run `python3 genserver.py --gpu 0` (inside `tmux` so it keeps running). `mode photoreal OK` should appear.
 2. **Unity PC:** open a tunnel and leave it open: `ssh -N -L 8765:127.0.0.1:8765 user@gpu-machine`.
 3. **Unity PC:** in `python/genserver` run
    `python generate_to_unity.py "cozy warm book popup" --scenario ../../Assets/BlockBoardScenarios/scenario1_cozy_book_popup.txt`.

@@ -48,6 +48,10 @@ public class DualSenseSupport : MonoBehaviour
     Color flashColor;
     Color lastSent;
     bool sentColor;
+    double reportTimeAtPick;   // pad.lastUpdateTime when this pad was picked
+    float pickedAt;
+    bool reportsSeen;
+    bool warnedNoReports;
 
     /// <summary>The PlayStation controller in use, or null.</summary>
     public DualShockGamepad Pad { get { return pad; } }
@@ -64,8 +68,15 @@ public class DualSenseSupport : MonoBehaviour
         }
         InputSystem.onDeviceChange += OnDeviceChange;
 
-        foreach (Gamepad g in Gamepad.all)
-            Debug.Log("[Gamepad] " + Describe(g) + " found");
+        // List what the Input System sees, so a controller that is missing or not recognized shows up in the Console
+        int pads = 0;
+        foreach (InputDevice d in InputSystem.devices)
+        {
+            if (d is Gamepad) { pads++; Debug.Log("[Gamepad] " + Describe(d) + " found"); }
+            else if (IsOtherController(d)) Debug.LogWarning("[Gamepad] " + Describe(d) + " found, but not as a gamepad (layout " + d.layout + "), so it is not used");
+        }
+        if (pads == 0)
+            Debug.Log("[Gamepad] no gamepad found. Plug one in (USB or Bluetooth) at any time; check Window > Analysis > Input Debugger if it never shows up");
         PickPad();
     }
 
@@ -88,7 +99,13 @@ public class DualSenseSupport : MonoBehaviour
 
     void OnDeviceChange(InputDevice device, InputDeviceChange change)
     {
-        if (!(device is Gamepad)) return;
+        if (!(device is Gamepad))
+        {
+            if (IsOtherController(device) && (change == InputDeviceChange.Added || change == InputDeviceChange.Removed))
+                Debug.LogWarning("[Gamepad] " + Describe(device) + (change == InputDeviceChange.Added ? " connected" : " disconnected")
+                                 + ", but not as a gamepad (layout " + device.layout + "), so it is not used");
+            return;
+        }
         switch (change)
         {
             case InputDeviceChange.Added:
@@ -109,8 +126,15 @@ public class DualSenseSupport : MonoBehaviour
     /// <summary>"DualSense (DualSense Wireless Controller)" etc.</summary>
     public static string Describe(InputDevice d)
     {
-        string kind = d is DualSenseGamepadHID ? "DualSense" : d is DualShockGamepad ? "DualShock" : "Gamepad";
+        string kind = d is DualSenseGamepadHID ? "DualSense" : d is DualShockGamepad ? "DualShock" : d is Gamepad ? "Gamepad" : "Device";
         return kind + " (" + d.displayName + ")";
+    }
+
+    // A joystick or other HID device that the Input System did not turn into a Gamepad
+    // (for example a controller it has no layout for). Keyboards, mice and XR devices are left out.
+    static bool IsOtherController(InputDevice d)
+    {
+        return d is Joystick || d.description.interfaceName == "HID";
     }
 
     // Prefer the gamepad used last (Gamepad.current) if it is a PlayStation controller.
@@ -128,6 +152,10 @@ public class DualSenseSupport : MonoBehaviour
         {
             pad = best;
             sentColor = false;   // send the light bar color again to the new controller
+            reportTimeAtPick = pad != null ? pad.lastUpdateTime : 0.0;
+            pickedAt = Time.unscaledTime;
+            reportsSeen = false;
+            warnedNoReports = false;
         }
     }
 
@@ -135,6 +163,7 @@ public class DualSenseSupport : MonoBehaviour
     {
         if (pad == null || !pad.added) return;
         if (Gamepad.current != pad && Gamepad.current is DualShockGamepad) PickPad();
+        CheckReports();
 
         if (hud != null && pad.touchpadButton.wasPressedThisFrame) hud.show = !hud.show;
 
@@ -154,6 +183,24 @@ public class DualSenseSupport : MonoBehaviour
                 lastSent = c;
                 sentColor = true;
             }
+        }
+    }
+
+    // Tells in the Console whether the controller's input reports reach Unity (the L panel shows the live values).
+    void CheckReports()
+    {
+        if (reportsSeen) return;
+        if (pad.lastUpdateTime > reportTimeAtPick)
+        {
+            reportsSeen = true;
+            Debug.Log("[Gamepad] input is arriving from " + Describe(pad));
+        }
+        else if (!warnedNoReports && Time.unscaledTime - pickedAt > 10f)
+        {
+            warnedNoReports = true;
+            Debug.LogWarning("[Gamepad] " + Describe(pad) + " is connected but no input has reached Unity in 10 s. " +
+                "If you moved the sticks: try a USB cable, quit Steam / DS4Windows / DSX, or pair it again. " +
+                "Press L to see its live values.");
         }
     }
 

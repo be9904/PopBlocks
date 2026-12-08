@@ -70,6 +70,9 @@ public class FirstPersonController : MonoBehaviour
     [Tooltip("Add DualSenseSupport (Console log, light bar, rumble) when the scene has none")]
     public bool autoAddDualSenseSupport = true;
 
+    /// <summary>False = the player ignores keyboard, mouse and gamepad (gravity still works). PromptBar sets it while typing.</summary>
+    public bool InputEnabled { get; set; } = true;
+
     /// <summary>True while the player runs (Shift held, or L3 run on).</summary>
     public bool IsRunning { get; private set; }
     /// <summary>True while the feet are on the ground.</summary>
@@ -131,10 +134,14 @@ public class FirstPersonController : MonoBehaviour
 
     void Update()
     {
-        UpdateCursor();
-        Look();
-        Move();
-        if (transform.position.y < -20f || ResetPressed()) TeleportTo(spawnPosition, spawnYaw);
+        bool active = InputEnabled && !PromptBar.IsTyping;
+        if (active)
+        {
+            UpdateCursor();
+            Look();
+        }
+        Move(active);
+        if (transform.position.y < -20f || (active && ResetPressed())) TeleportTo(spawnPosition, spawnYaw);
     }
 
     // ------------------------------------------------------------ public API
@@ -229,40 +236,44 @@ public class FirstPersonController : MonoBehaviour
         if (cameraTransform != null) cameraTransform.localRotation = Quaternion.Euler(pitch, 0f, 0f);
     }
 
-    void Move()
+    void Move(bool active)
     {
         if (cc == null || !cc.enabled) return;
         float dt = Time.deltaTime;
 
-        // ---- read input
+        // ---- read input (none while typing a prompt: the player only falls / stands)
         Vector2 input = Vector2.zero;
         bool shiftRun = false;
         bool jump = false;
+        if (!active) stickRun = false;
+        else
+        {
 #if ENABLE_INPUT_SYSTEM
-        Keyboard k = Keyboard.current;
-        if (k != null)
-        {
-            if (k.wKey.isPressed || k.upArrowKey.isPressed) input.y += 1f;
-            if (k.sKey.isPressed || k.downArrowKey.isPressed) input.y -= 1f;
-            if (k.dKey.isPressed || k.rightArrowKey.isPressed) input.x += 1f;
-            if (k.aKey.isPressed || k.leftArrowKey.isPressed) input.x -= 1f;
-            shiftRun = k.leftShiftKey.isPressed || k.rightShiftKey.isPressed;   // hold to run
-            jump |= k.spaceKey.wasPressedThisFrame;
-        }
-        Gamepad g = Gamepad.current;
-        if (g != null)
-        {
-            Vector2 stick = g.leftStick.ReadValue();
-            input += stick;
-            UpdateStickRun(stick, g.leftStickButton.wasPressedThisFrame, g.leftStickButton.isPressed, dt);
-            jump |= g.buttonSouth.wasPressedThisFrame;                         // X (Cross) on a DualSense
-        }
-        else stickRun = false;
+            Keyboard k = Keyboard.current;
+            if (k != null)
+            {
+                if (k.wKey.isPressed || k.upArrowKey.isPressed) input.y += 1f;
+                if (k.sKey.isPressed || k.downArrowKey.isPressed) input.y -= 1f;
+                if (k.dKey.isPressed || k.rightArrowKey.isPressed) input.x += 1f;
+                if (k.aKey.isPressed || k.leftArrowKey.isPressed) input.x -= 1f;
+                shiftRun = k.leftShiftKey.isPressed || k.rightShiftKey.isPressed;   // hold to run
+                jump |= k.spaceKey.wasPressedThisFrame;
+            }
+            Gamepad g = Gamepad.current;
+            if (g != null)
+            {
+                Vector2 stick = g.leftStick.ReadValue();
+                input += stick;
+                UpdateStickRun(stick, g.leftStickButton.wasPressedThisFrame, g.leftStickButton.isPressed, dt);
+                jump |= g.buttonSouth.wasPressedThisFrame;                         // X (Cross) on a DualSense
+            }
+            else stickRun = false;
 #else
-        input = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
-        shiftRun = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-        jump = Input.GetKeyDown(KeyCode.Space);
+            input = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+            shiftRun = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            jump = Input.GetKeyDown(KeyCode.Space);
 #endif
+        }
         input = Vector2.ClampMagnitude(input, 1f);
 
         // ---- ground check, jump (with a short buffer before landing and a short grace after leaving an edge)

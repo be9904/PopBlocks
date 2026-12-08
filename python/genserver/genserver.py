@@ -22,6 +22,8 @@ import json
 import os
 import queue
 import re
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -40,6 +42,23 @@ def log(*a):
 
 
 # ---------------------------------------------------------------------------- jobs
+
+GPU_PACKAGES = ("torch", "diffusers", "transformers", "trimesh", "spconv")
+
+
+def missing_gpu_packages(python):
+    """FLUX / TRELLIS packages the given Python cannot find: [] = all there, None = the Python does not run."""
+    if not os.path.isfile(python):
+        return None
+    code = "import importlib.util as u; print(','.join(m for m in %r if u.find_spec(m) is None))" % (GPU_PACKAGES,)
+    try:
+        r = subprocess.run([python, "-c", code], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return [m for m in r.stdout.strip().split(",") if m]
+
 
 class Job:
     def __init__(self, job_id, req, types):
@@ -124,7 +143,11 @@ class Server:
             os.makedirs(d, exist_ok=True)
         self.blockstage_dir = os.path.abspath(a.blockstage)
         models = os.path.join(self.blockstage_dir, "models")
-        self.trellis_python = a.trellis_python or os.path.join(models, ".venv", "bin", "python")
+        # FLUX / TRELLIS python: --trellis-python, else models/.venv if it exists, else the Python running this
+        # server (setup_trellis.sh installs the packages straight into the current Python, e.g. in a Docker container)
+        venv_python = os.path.join(models, ".venv", "bin", "python")
+        self.trellis_python = a.trellis_python or (venv_python if os.path.isfile(venv_python) else sys.executable)
+        self.trellis_missing = missing_gpu_packages(self.trellis_python) if a.gpu else []
         self.trellis_script = a.trellis_script or os.path.join(models, "run_trellis.py")
         self.flux_script = a.flux_script or os.path.join(HERE, "flux_image.py")
         self.gpu = a.gpu
@@ -185,9 +208,15 @@ class Server:
     # -------- modes
     def modes(self):
         ok, why = self.client.available()
-        gpu_ok = bool(self.gpu) and os.path.isfile(self.trellis_python)
-        gpu_why = ("GPU " + self.gpu) if gpu_ok else ("start with --gpu 0 on the GPU machine" if not self.gpu
-                                                       else f"TRELLIS venv not found: {self.trellis_python}")
+        if not self.gpu:
+            gpu_ok, gpu_why = False, "start with --gpu 0 on the GPU machine"
+        elif self.trellis_missing is None:
+            gpu_ok, gpu_why = False, f"cannot run {self.trellis_python} (see blockstage/models/setup_trellis.sh)"
+        elif self.trellis_missing:
+            gpu_ok, gpu_why = False, (f"{self.trellis_python} has no {', '.join(self.trellis_missing)} "
+                                      f"(run blockstage/models/setup_trellis.sh with this Python)")
+        else:
+            gpu_ok, gpu_why = True, f"GPU {self.gpu}, {self.trellis_python}"
         return {"photoreal": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
                 "claude": {"ok": ok, "info": why},
                 "mock": {"ok": True, "info": "fake shape programs, no AI"},
@@ -358,7 +387,9 @@ def main():
     ap.add_argument("--parallel", type=int, default=4, help="objects modelled at the same time (Claude calls)")
     ap.add_argument("--blockstage", default=os.path.join(HERE, "..", "blockstage"))
     ap.add_argument("--gpu", default=os.environ.get("CUDA_VISIBLE_DEVICES", ""), help="GPU index for flux_trellis")
-    ap.add_argument("--trellis-python", default=None, help="default: blockstage/models/.venv/bin/python")
+    ap.add_argument("--trellis-python", default=None,
+                    help="Python with FLUX / TRELLIS installed (default: blockstage/models/.venv/bin/python "
+                         "if it exists, else the Python running genserver)")
     ap.add_argument("--trellis-script", default=None, help="default: blockstage/models/run_trellis.py")
     ap.add_argument("--flux-script", default=None, help="default: genserver/flux_image.py")
     ap.add_argument("--mock-delay", type=float, default=1.0, help="seconds per mock object (to see progress)")

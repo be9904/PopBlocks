@@ -56,13 +56,14 @@ python3 build_viewer.py                      # viewer/blockstage.html 갱신 →
 ## TRELLIS / FLUX.2 klein (B, C)
 
 ```bash
-bash models/setup_trellis.sh      # TRELLIS 고정 커밋 clone + 패치, models/.venv 생성 (약 9 GB)
+bash models/setup_trellis.sh      # TRELLIS 고정 커밋 clone + 패치, 패키지를 지금 파이썬(python3)에 바로 설치 (약 9 GB)
+                                  # 다른 파이썬: PYTHON=/opt/conda/bin/python bash models/setup_trellis.sh
 export CUDA_VISIBLE_DEVICES=0     # run_trellis.py는 이 변수가 없으면 실행을 거부함 (공용 서버 보호용)
 
 # B. 텍스트 → 3D
-models/.venv/bin/python models/run_trellis.py --text "a wooden retail counter" --out out/counter.glb
+python3 models/run_trellis.py --text "a wooden retail counter" --out out/counter.glb
 # C. 텍스트 → 이미지(FLUX.2 klein) → 3D
-models/.venv/bin/python models/run_trellis.py --image some_object.png --out out/object.glb
+python3 models/run_trellis.py --image some_object.png --out out/object.glb
 ```
 
 - 모델 가중치는 첫 실행 때 Hugging Face에서 받습니다(`microsoft/TRELLIS-text-xlarge`, `microsoft/TRELLIS-image-large`,

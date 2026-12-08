@@ -172,6 +172,17 @@ public class BlockBoardReceiver : MonoBehaviour
         SetCell(row, col, id ?? "", -1);
     }
 
+    /// <summary>
+    /// A prompt typed inside Unity (for example PromptBar): raises PromptReceived for every listener
+    /// (GenerationClient, BoardSceneDirector ...). Unlike InjectMessage it does not count as a board message.
+    /// </summary>
+    public void SubmitPrompt(string text, string source = "user")
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        if (logEvents) Debug.Log("[BlockBoard] prompt (" + source + "): " + text);
+        Raise(PromptReceived, text);
+    }
+
     /// <summary>Ask the ESP32 to send its full state now.</summary>
     public void RequestSync()
     {

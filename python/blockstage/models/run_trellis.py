@@ -2,9 +2,10 @@
 """
 Minimal CLI for Microsoft TRELLIS v1 (text-to-3D and image-to-3D) -> textured GLB.
 
-  CUDA_VISIBLE_DEVICES=0 .venv/bin/python run_trellis.py --text "a wooden counter" --out out/x.glb [--seed 0]
-  CUDA_VISIBLE_DEVICES=0 .venv/bin/python run_trellis.py --image in.png --out out/y.glb
-  CUDA_VISIBLE_DEVICES=0 .venv/bin/python run_trellis.py --jobs jobs.json
+  (python3 = the Python setup_trellis.sh installed into, or .venv/bin/python if you made a venv)
+  CUDA_VISIBLE_DEVICES=0 python3 run_trellis.py --text "a wooden counter" --out out/x.glb [--seed 0]
+  CUDA_VISIBLE_DEVICES=0 python3 run_trellis.py --image in.png --out out/y.glb
+  CUDA_VISIBLE_DEVICES=0 python3 run_trellis.py --jobs jobs.json
       jobs.json = [{"text": "...", "out": "a.glb"}, {"image": "in.png", "out": "b.glb", "seed": 3}, ...]
 
 One JSON line per job is printed on stdout (everything else goes to stderr):
