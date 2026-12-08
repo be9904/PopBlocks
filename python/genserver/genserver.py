@@ -65,8 +65,9 @@ def missing_gpu_packages(python):
 def find_fbx_converter(path):
     """
     The .glb -> .fbx tool: ("blender", path) for a Blender program, ("python", path) for a Python with bpy,
-    ("assimp", path) for the assimp command line tool (apt-get install assimp-utils), or None.
-    Without --blender: blender on PATH, else this Python if it has bpy, else assimp on PATH.
+    ("assimp", path) for the assimp command line tool, or None.
+    Without --blender: blender on PATH, else this Python if it has bpy. assimp is used only when named with --blender,
+    because its .fbx files lose the link between material and texture (tested with assimp 5.3.1 and a TRELLIS-style .glb).
     """
     if path:
         path = os.path.expanduser(path)
@@ -77,6 +78,8 @@ def find_fbx_converter(path):
         if os.path.basename(exe).lower().startswith("blender"):
             return ("blender", exe)
         if os.path.basename(exe).lower().startswith("assimp"):
+            log("  warning: assimp .fbx files lose the texture link (objects show plain colours in Unity); "
+                "prefer Blender or --no-fbx (.glb with glTFast)")
             return ("assimp", exe)
         r = subprocess.run([exe, "-c", "import bpy"], capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
@@ -88,9 +91,6 @@ def find_fbx_converter(path):
         return ("blender", exe)
     if importlib.util.find_spec("bpy") is not None:
         return ("python", sys.executable)
-    exe = shutil.which("assimp")
-    if exe:
-        return ("assimp", exe)
     return None
 
 
@@ -135,6 +135,11 @@ class Job:
             self.title = plan.get("title")
             self.env = plan.get("env")
             self.scene_description = plan.get("scene_description")
+
+    def set_env(self, env):
+        """Floor / wall colours measured in the layout mode's scene photo (they replace the planned ones)."""
+        with self.lock:
+            self.env = {**(self.env or {}), **{k: v for k, v in (env or {}).items() if v}}
 
     def set_scene_file(self, kind, name):
         with self.lock:
@@ -466,8 +471,8 @@ def main():
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where files, plans and logs go")
     ap.add_argument("--runs-out", default=None, help="one folder per prompt + layout with pictures and 3D files (default: <out>/runs)")
     ap.add_argument("--blender", default=None,
-                    help="for .glb -> .fbx: a Blender program (blender), a Python with the bpy module, or assimp "
-                         "(default: blender on PATH, else this Python if it has bpy, else assimp on PATH)")
+                    help="for .glb -> .fbx: a Blender program (blender), a Python with the bpy module, or assimp (textures get lost) "
+                         "(default: blender on PATH, else this Python if it has bpy)")
     ap.add_argument("--no-fbx", action="store_true", help="send .glb / .json to Unity instead of .fbx")
     ap.add_argument("--default-mode", default=None, choices=pipeline.MODES,
                     help="mode when a request names none (default: photoreal with --gpu, else claude)")
@@ -507,7 +512,7 @@ def main():
     if srv.fbx:
         log(f"  FBX: {srv.fbx[0]} {srv.fbx[1]}  (3D files go to Unity as .fbx)")
     else:
-        log("  FBX: off (" + ("--no-fbx" if a.no_fbx else "no converter found: install assimp-utils or Blender, or pass --blender <blender | python with bpy | assimp>")
+        log("  FBX: off (" + ("--no-fbx" if a.no_fbx else "no Blender found: pass --blender <blender | python with bpy>")
             + "); 3D files go to Unity as .glb / .json")
     log("  waiting for requests; each one is printed here as  <- METHOD /path from <address>")
     try:

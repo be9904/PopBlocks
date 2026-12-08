@@ -53,8 +53,14 @@ public class PromptBar : MonoBehaviour
 
     const string FieldName = "PopBlocksPromptField";
     const string ServerFieldName = "PopBlocksServerField";
-    // Same order as GenerationClient.Mode (the toolbar index is the enum value)
-    static readonly string[] ModeNames = { "photoreal", "claude", "mock", "mock_glb", "layout" };
+    // Modes in the toolbar; the test modes only in debug mode (L)
+    static readonly GenerationClient.Mode[] MainModes =
+        { GenerationClient.Mode.layout, GenerationClient.Mode.photoreal, GenerationClient.Mode.claude };
+    static readonly GenerationClient.Mode[] AllModes =
+        { GenerationClient.Mode.layout, GenerationClient.Mode.photoreal, GenerationClient.Mode.claude,
+          GenerationClient.Mode.mock, GenerationClient.Mode.mock_glb };
+    static readonly string[] MainModeNames = { "layout", "photoreal", "claude" };
+    static readonly string[] AllModeNames = { "layout", "photoreal", "claude", "mock", "mock_glb" };
 
     bool open;
     bool focusPending;
@@ -275,7 +281,12 @@ public class PromptBar : MonoBehaviour
         GUILayout.BeginHorizontal();
         if (client != null)
         {
-            client.mode = (GenerationClient.Mode)GUILayout.Toolbar((int)client.mode, ModeNames, GUILayout.Width(400f));
+            var modes = DebugMode.On ? AllModes : MainModes;
+            string[] names = DebugMode.On ? AllModeNames : MainModeNames;
+            int selected = System.Array.IndexOf(modes, client.mode);   // -1: a test mode while debug mode is off
+            int picked = GUILayout.Toolbar(selected, names, GUILayout.Width(80f * names.Length));
+            if (picked >= 0 && picked != selected) client.mode = modes[picked];
+            if (selected < 0) GUILayout.Label("mode: " + client.mode, small, GUILayout.Width(110f));
             if (GUILayout.Button("Clear objects", GUILayout.Width(100f))) client.ClearGenerated();
             GUILayout.Space(10f);
             GUILayout.Label("server", small, GUILayout.Width(42f));

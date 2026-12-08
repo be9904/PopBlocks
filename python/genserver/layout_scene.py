@@ -1,8 +1,9 @@
 """Board layout -> FLUX.2 klein scene -> one object photo per block type (the input for TRELLIS image->3D).
 
 Steps (genserver.py runs this for the "layout" mode):
-  1) Draw the board as simple primitives: a gray board and one coloured box per placed block. All boxes are the
-     same size, like the real blocks; only the colour tells the block type. Fixed camera from the entrance (R1 side).
+  1) Draw the board as simple primitives: a gray board, the two room walls right behind column C1 and row R6
+     (beige), and one coloured box per placed block. All boxes are the same size, like the real blocks; only the
+     colour tells the block type. Fixed camera from the entrance (R1 side).
   2) FLUX.2 klein turns that picture into a photo of the space in the prompt's style: same camera, and one real object
      standing on the spot of every coloured box, in its natural size (the boxes only mark positions; the prompt
      names what each colour is).
@@ -10,6 +11,8 @@ Steps (genserver.py runs this for the "layout" mode):
      into the photo, that part is cut out, and
      FLUX.2 klein redraws that object alone on a white background (a product photo, for TRELLIS).
      A type that is not on the board gets an object drawn in the style of the whole photo.
+  4) The floor and wall colours of the photo (median of many points on empty floor cells and on the walls) go back
+     to genserver as "env" {"floor": "#rrggbb", "wall": "#rrggbb"}; Unity paints its room with them.
 
 Run with the Python that has torch + diffusers (the one blockstage/models/setup_trellis.sh installed into):
   CUDA_VISIBLE_DEVICES=0 python3 layout_scene.py --job job.json
@@ -60,16 +63,19 @@ EXTRA_COLOURS = [("brown", (140, 90, 50)), ("lime", (150, 205, 50)), ("navy", (3
 BACKGROUND = (226, 226, 230)
 BOARD = (150, 150, 155)
 BOARD_EDGE = (118, 118, 124)
+WALL = (218, 202, 176)          # the room walls behind C1 and R6 (beige, unlike any block colour)
+WALL_HEIGHT = 3.0               # metres (PopBlocksRoom's ceiling height)
 BLOCK_FOOTPRINT = 0.72   # box width and depth, share of a cell (all blocks the same)
 BLOCK_HEIGHT = 0.72      # box height, share of a cell
 
 SCENE_PROMPT = (
     "Turn this simple colour-coded 3D layout into a photorealistic interior photograph of {concept}. {description} "
-    "Keep exactly the same camera angle and the same floor area. The coloured boxes only mark where objects stand; "
+    "Keep exactly the same camera angle, the same floor area and the same two walls. The two beige walls are the "
+    "walls of the room: give them a wall finish and colour that suit the style. The coloured boxes only mark where objects stand; "
     "they all have the same size on purpose. Put one real piece of furniture or object on the spot of every coloured "
     "box, centred on it, in the natural real-world size and shape of that object: {legend}. Every object must look "
     "like the real thing, not like a box or a plinth, with realistic materials, textures, details and lighting that "
-    "suit the style. The gray board becomes a real floor. No coloured boxes left, no people, no text.")
+    "suit the style. The gray board becomes a real floor that suits the style. No coloured boxes left, no people, no text.")
 OBJECT_PROMPT = (
     "Product photo of the {label} in the centre of the reference photo: the same object with the same shape, "
     "materials and colours, shown alone and whole, three-quarter front view from slightly above, on a plain white "
@@ -168,7 +174,11 @@ FACE_LIGHT = {(0, 1, 0): 1.0, (0, 0, -1): 0.82, (0, 0, 1): 0.6, (-1, 0, 0): 0.68
 
 
 def render_layout(job, ss=2):
-    """Returns (image, boxes). boxes: one dict per placed block with its id, cell, colour and 2D bbox in pixels."""
+    """
+    Returns (image, boxes, samples). boxes: one dict per placed block with its id, cell, colour and 2D bbox in pixels.
+    samples: {"floor": [(u, v), ...], "wall": [...]}: pixels on empty floor cells and on the walls, away from
+    every block's space, where the floor and wall colours of the generated photo are measured.
+    """
     W, H = int(job.get("width", 1280)), int(job.get("height", 768))
     rows, cols, cell = int(job["rows"]), int(job["cols"]), float(job["cell"])
     max_h = float(job.get("max_height", 2.8))
@@ -186,6 +196,12 @@ def render_layout(job, ss=2):
     def poly(points, fill, outline=None, width=0):
         pts = [cam.project(p)[:2] for p in points]
         dr.polygon(pts, fill=fill, outline=outline, width=width)
+
+    # the room walls right behind C1 (x = 0) and R6 (z = depth): only their inner faces show
+    wall_h = float(job.get("wall_height", WALL_HEIGHT))
+    poly([(0.0, 0.0, 0.0), (0.0, wall_h, 0.0), (0.0, wall_h, bd), (0.0, 0.0, bd)], shade(WALL, 0.9))
+    poly([(0.0, 0.0, bd), (0.0, wall_h, bd), (bw, wall_h, bd), (bw, 0.0, bd)], WALL)
+    dr.line([cam.project(p)[:2] for p in ((0.0, 0.0, bd), (0.0, wall_h, bd))], fill=shade(WALL, 0.7), width=ss)
 
     # the board: a thin slab
     t = 0.06
@@ -227,7 +243,45 @@ def render_layout(job, ss=2):
     img = img.resize((W, H), Image.LANCZOS)
     for bx in boxes:
         del bx["geom"]
-    return img, boxes
+
+    # where to measure the floor and wall colours of the photo later
+    def free(p):
+        u, v, _ = cam.project(p)
+        u, v = u / ss, v / ss
+        if not (2 <= u < W - 2 and 2 <= v < H - 2):
+            return None
+        for bx in boxes:
+            x0, y0, x1, y1 = bx["reach"]
+            if x0 <= u <= x1 and y0 <= v <= y1:
+                return None
+        return (u, v)
+    taken = {(int(b["row"]), int(b["col"])) for b in job.get("blocks", [])}
+    grid = (0.2, 0.35, 0.5, 0.65, 0.8)
+    floor = [free(((c + fx) * cell, 0.0, (r + fz) * cell))
+             for r in range(rows) for c in range(cols) if (r, c) not in taken for fx in grid for fz in grid]
+    heights_on_wall = [wall_h * k for k in (0.2, 0.35, 0.5, 0.65, 0.8)]
+    wall = ([free((0.0, y, bd * k)) for k in (0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 0.97) for y in heights_on_wall] +
+            [free((bw * k, y, bd)) for k in (0.03, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9) for y in heights_on_wall])
+    samples = {"floor": [p for p in floor if p], "wall": [p for p in wall if p]}
+    return img, boxes, samples
+
+
+def measure_colours(photo, samples, min_points=6):
+    """Median colour of the photo around each sample point -> {"floor": "#rrggbb", "wall": "#rrggbb"} (what was measurable)."""
+    px = photo.convert("RGB").load()
+    W, H = photo.size
+    out = {}
+    for name, points in samples.items():
+        cols = []
+        for u, v in points:
+            u, v = int(u), int(v)
+            near = [px[x, y] for x in range(max(0, u - 2), min(W, u + 3)) for y in range(max(0, v - 2), min(H, v + 3))]
+            cols.append(tuple(sum(c[i] for c in near) / len(near) for i in range(3)))
+        if len(cols) < min_points:
+            continue
+        med = [sorted(c[i] for c in cols)[len(cols) // 2] for i in range(3)]
+        out[name] = "#%02x%02x%02x" % tuple(int(round(x)) for x in med)
+    return out
 
 
 def occlusion(box, boxes):
@@ -295,7 +349,7 @@ def run(job, steps=4, render_only=False):
     seed = int(job.get("seed", 0))
     types = job.get("types", [])
 
-    layout, boxes = render_layout(job)
+    layout, boxes, samples = render_layout(job)
     lp = os.path.join(out_dir, prefix + "_layout.png")
     save(layout, lp)
     picked = pick_boxes(boxes)
@@ -314,6 +368,9 @@ def run(job, steps=4, render_only=False):
         for tid, b in picked.items():
             dr.rectangle(crop_rect(b.get("reach") or b["bbox"], W, H), outline=(0, 0, 0), width=3)
             dr.text((b["bbox"][0], b["bbox"][1] - 14), f"{tid} {b['cell']}", fill=(0, 0, 0))
+        for name, dot_colour in (("floor", (0, 160, 0)), ("wall", (0, 60, 220))):   # where the colours are measured
+            for u, v in samples[name]:
+                dr.ellipse([u - 2, v - 2, u + 2, v + 2], fill=dot_colour)
         save(layout, os.path.join(out_dir, prefix + "_crops.png"))
         return 0
 
@@ -340,8 +397,10 @@ def run(job, steps=4, render_only=False):
         if scene.size != (W, H):
             scene = scene.resize((W, H), Image.LANCZOS)
         save(scene, sp)
+        env = measure_colours(scene, samples)     # floor and wall colours for Unity's room
+        info["env"] = env
         write_info()
-        emit({"step": "scene", "ok": True, "out": sp, "prompt": prompt, "gen_s": round(time.time() - t, 2)})
+        emit({"step": "scene", "ok": True, "out": sp, "prompt": prompt, "gen_s": round(time.time() - t, 2), "env": env})
     except Exception as e:  # without a scene there is nothing to cut objects from
         emit({"step": "scene", "ok": False, "error": f"{type(e).__name__}: {e}"})
         return 1

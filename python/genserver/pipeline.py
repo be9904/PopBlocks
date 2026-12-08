@@ -443,6 +443,13 @@ def run_job(ctx, job):
                     job.update_obj(tid, status="error", stage=None, error=f"delivery failed: {e}")
 
 
+def use_measured_env(ctx, job):
+    """Floor / wall colours measured in an earlier scene photo of this prompt + layout (out/runs/<run>/env.json)."""
+    measured = ctx.load_json(os.path.join(run_dir(ctx, job), "env.json"))
+    if measured:
+        job.set_env(measured)
+
+
 def _generate(ctx, job):
     req, mode, concept = job.req, job.req["mode"], job.req["prompt"]
     types = job.types
@@ -461,6 +468,8 @@ def _generate(ctx, job):
         job.set_scene(plan or {"title": concept[:40], "env": mock_gen.env_colours(concept)})
         if plan and mode == "photoreal":
             attach_concept_photo(ctx, job, concept, plan)
+        if mode == "layout":
+            use_measured_env(ctx, job)
         return
 
     if mode in ("mock", "mock_glb"):
@@ -502,6 +511,8 @@ def _generate(ctx, job):
         plan = merged
     ctx.save_json(os.path.join(ctx.plans_dir, pk + ".json"), plan)
     job.set_scene(plan)
+    if mode == "layout":
+        use_measured_env(ctx, job)
     for t, _ in todo:
         item = plan["objects"][t["id"]]
         if t.get("prompt"):       # a prompt given by the caller for this type wins
@@ -759,6 +770,10 @@ def run_layout(ctx, job, concept, plan, todo):
             if rec.get("ok"):
                 job.note("scene photo saved: " + rec["out"])
                 job.note("scene prompt: " + rec.get("prompt", ""))
+                if rec.get("env"):
+                    job.set_env(rec["env"])
+                    ctx.save_json(os.path.join(run_dir(ctx, job), "env.json"), rec["env"])
+                    job.note("floor / wall colours from the photo: " + json.dumps(rec["env"]))
                 job.set_message(f"FLUX.2 klein: cutting out {len(todo)} object(s) from the photo")
                 for t, _ in todo:
                     job.update_obj(t["id"], stage="object image")

@@ -1,16 +1,21 @@
 // PopBlocksRoom.cs
 // The room around the board area in the desktop FPS scene: floor, four walls and a ceiling at real scale
-// (1 Unity unit = 1 m). The 6 x 4 board area (BlockBoardArea) lies on the floor and the room adds aisles:
+// (1 Unity unit = 1 m). The 6 x 4 board area (BlockBoardArea) lies on the floor. With wallsAtBoard (default)
+// the store walls stand right behind column C1 and row R6, as in the layout picture the generator draws;
+// the other two sides get aisles:
 //
-//             back wall
-//    +--------------------------+
-//    |        backMargin        |
-//    |    +----- R6 -----+      |
-//    |    |  board area  |      |   sideMargin on the left and right
-//    |    +----- R1 -----+      |
+//              back wall, right behind R6
+//    +---------------------+--------+
+//    | R6                  |        |
+//    |     board area      | aisle  |   left wall right behind C1,
+//    | R1  C1 ...... C4    |        |   sideMargin aisle right of C4
+//    +---------------------+        |
 //    |  frontMargin (entrance aisle, the player starts here)
-//    +--------------------------+
-//             front wall
+//    +------------------------------+
+//              front wall
+//
+// Floor and walls take the colours of the generated scene (GenerationClient.SceneColorsChanged: in layout mode
+// measured in the FLUX photo of the space, otherwise from the plan); Clear objects brings back their own colours.
 //
 // With a 1.5 m cell the board area is 6 m wide (C1..C4) and 9 m deep (R1..R6), so the default room is
 // about 7.6 m x 11.8 m with a 3 m ceiling: the size of a small pop-up store.
@@ -35,9 +40,12 @@ public class PopBlocksRoom : MonoBehaviour
     public float ceilingHeight = 3.0f;
     [Tooltip("Aisle in front of row R1 (the entrance side, where the player starts)")]
     public float frontMargin = 2.0f;
-    [Tooltip("Aisle left of C1 and right of C4")]
+    [Tooltip("The left wall stands right behind column C1 and the back wall right behind row R6 (no aisle there), " +
+             "like the store layout the generator draws. Off = aisles on all sides")]
+    public bool wallsAtBoard = true;
+    [Tooltip("Aisle right of C4 (and left of C1 when Walls At Board is off)")]
     public float sideMargin = 0.8f;
-    [Tooltip("Aisle behind row R6")]
+    [Tooltip("Aisle behind row R6 (only when Walls At Board is off)")]
     public float backMargin = 0.8f;
     public float wallThickness = 0.2f;
     public bool buildCeiling = true;
@@ -50,6 +58,15 @@ public class PopBlocksRoom : MonoBehaviour
     public float floorTileSize = 0.75f;
     [Tooltip("Off = floor, walls and ceiling do not block the sun (even, store-like light)")]
     public bool shellCastsShadows = false;
+
+    [Header("Style colours")]
+    [Tooltip("Paint the floor and the walls with the colours of the generated scene (Play mode)")]
+    public bool usePromptColors = true;
+    [Tooltip("Empty = the first GenerationClient in the scene")]
+    public GenerationClient generation;
+    [Tooltip("Average brightness of the floor texture (the generated tile is about 0.78). A style colour is divided by it, " +
+             "so a textured floor ends up about that colour. Used only when the floor material has a texture")]
+    [Range(0.2f, 1f)] public float floorTextureBrightness = 0.78f;
 
     [Header("Player")]
     [Tooltip("Optional. Put at the entrance, facing R6, when Play starts")]
@@ -67,7 +84,9 @@ public class PopBlocksRoom : MonoBehaviour
         get
         {
             Vector2 b = BoardSize;
-            return Rect.MinMaxRect(-sideMargin, -frontMargin, b.x + sideMargin, b.y + backMargin);
+            float left = wallsAtBoard ? 0f : sideMargin;
+            float back = wallsAtBoard ? 0f : backMargin;
+            return Rect.MinMaxRect(-left, -frontMargin, b.x + sideMargin, b.y + back);
         }
     }
 
@@ -92,6 +111,74 @@ public class PopBlocksRoom : MonoBehaviour
     {
         if (transform.Find(RootName) == null || builtKey != SizeKey()) Build();
         if (player != null && movePlayerToEntrance) player.TeleportTo(EntrancePoint(), EntranceYaw(), true);
+        if (gen != null && (gen.FloorColor.HasValue || gen.WallColor.HasValue)) OnSceneColors(gen.FloorColor, gen.WallColor);
+    }
+
+    void OnEnable()
+    {
+        gen = generation != null ? generation : FindFirstObjectByType<GenerationClient>();
+        if (gen != null) gen.SceneColorsChanged += OnSceneColors;
+    }
+
+    void OnDisable()
+    {
+        if (gen != null) gen.SceneColorsChanged -= OnSceneColors;
+    }
+
+    // ------------------------------------------------------------ style colours
+
+    GenerationClient gen;
+    Color? floorStyle, wallStyle;
+    readonly System.Collections.Generic.Dictionary<Renderer, Color> ownColors =
+        new System.Collections.Generic.Dictionary<Renderer, Color>();
+
+    void OnSceneColors(Color? floor, Color? wall)
+    {
+        floorStyle = floor;
+        wallStyle = wall;
+        ApplyStyleColors();
+    }
+
+    /// <summary>Paints the floor and walls with the scene colours, or gives them back their own colours (Play mode only;
+    /// the material assets are not changed).</summary>
+    public void ApplyStyleColors()
+    {
+        if (!Application.isPlaying) return;
+        Transform root = transform.Find(RootName);
+        if (root == null) return;
+        foreach (Transform part in root)
+        {
+            bool isFloor = part.name == "Floor", isWall = part.name.StartsWith("Wall_");
+            if (!isFloor && !isWall) continue;
+            var r = part.GetComponent<Renderer>();
+            if (r == null) continue;
+            Material m = r.material;   // this renderer's own copy
+            Color own;
+            if (!ownColors.TryGetValue(r, out own)) { own = BaseColor(m); ownColors[r] = own; }
+            Color? style = usePromptColors ? (isFloor ? floorStyle : wallStyle) : null;
+            Color c = own;
+            if (style.HasValue)
+            {
+                c = style.Value;
+                if (m.mainTexture != null && floorTextureBrightness > 0.05f)
+                {
+                    float k = 1f / floorTextureBrightness;
+                    c = new Color(Mathf.Clamp01(c.r * k), Mathf.Clamp01(c.g * k), Mathf.Clamp01(c.b * k), own.a);
+                }
+            }
+            SetBaseColor(m, c);
+        }
+    }
+
+    static Color BaseColor(Material m)
+    {
+        return m.HasProperty("_BaseColor") ? m.GetColor("_BaseColor") : m.color;
+    }
+
+    static void SetBaseColor(Material m, Color c)
+    {
+        if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", c);
+        else m.color = c;
     }
 
     // ------------------------------------------------------------ build
@@ -135,6 +222,8 @@ public class PopBlocksRoom : MonoBehaviour
             MakeBox(root, "Ceiling", new Vector3(c.x, h + t * 0.5f, c.y), new Vector3(w + 2f * t, t, d + 2f * t), ceilMat, 1f);
 
         builtKey = SizeKey();
+        ownColors.Clear();
+        ApplyStyleColors();   // a rebuild during Play keeps the scene colours
 #if UNITY_EDITOR
         if (!Application.isPlaying) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(gameObject.scene);
 #endif
@@ -147,7 +236,7 @@ public class PopBlocksRoom : MonoBehaviour
             b.x.ToString("0.###"), b.y.ToString("0.###"), ceilingHeight.ToString("0.###"),
             frontMargin.ToString("0.###"), sideMargin.ToString("0.###"), backMargin.ToString("0.###"),
             wallThickness.ToString("0.###"), floorTileSize.ToString("0.###"), buildCeiling ? "c" : "-",
-            shellCastsShadows ? "s" : "-" });
+            shellCastsShadows ? "s" : "-", wallsAtBoard ? "w" : "-" });
     }
 
     GameObject MakeBox(Transform parent, string name, Vector3 center, Vector3 size, Material mat, float uvMeters)

@@ -2,7 +2,7 @@
 // Put on every AI-generated object (GenerationClient adds it to the template; the spawner's copies keep it),
 // so during Play you can tell which prompt message made an object: select it and look at the Inspector.
 // The message id is also in the object names: Gen_<message id>_<block>_<label> (template) and
-// Block_<cell>_<block>_<message id> (the copies on the cells), and in the file names: <message id>_<block>.fbx (server and Assets/Generated/Runs/).
+// Block_<cell>_<block>_<message id> (the copies on the cells), and in the file names: <message id>_<block>.glb / .fbx (server and Assets/Generated/Runs/).
 
 using UnityEngine;
 
@@ -19,6 +19,7 @@ public class GeneratedObjectInfo : MonoBehaviour
     public string mode;
     [Tooltip("File the object was loaded from, on the generation server")]
     public string file;
-    [Tooltip("Where the .fbx was saved in this project (Assets/Generated/Runs/<prompt + layout>/...). Empty for .glb / .json objects")]
+    [Tooltip("Where the .glb / .fbx was saved in this project (Assets/Generated/Runs/<prompt + layout>/...). " +
+             "Empty when it was loaded directly (built player, Save In Project off) or for .json shape objects")]
     public string assetPath;
 }

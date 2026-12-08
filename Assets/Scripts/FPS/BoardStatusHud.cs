@@ -3,7 +3,8 @@
 // the last few block events, and the controls. F1 hides or shows it.
 // The Console log itself comes from BlockBoardReceiver (Log Events, Log Raw Messages).
 // If no board message arrives within hintAfterSeconds, a checklist is printed to the Console once.
-// L opens the detailed BoardDebugWindow (added by itself when the scene has none: autoAddDebugWindow).
+// L turns debug mode on and off: the detailed BoardDebugWindow (added by itself when the scene has none:
+// autoAddDebugWindow), the floor grid and labels, and the test modes in the prompt bar (see DebugMode).
 
 using System.Collections.Generic;
 using System.Text;
@@ -125,7 +126,7 @@ public class BoardStatusHud : MonoBehaviour
               .Append("\n  L-stick: walk   L3 ").Append(l3Toggle ? "(click)" : "(hold)").Append(": run")
               .Append(jump ? (ps ? "   X: jump" : "   A: jump") : "")
               .Append("   R-stick: look   ").Append(ps ? "Create" : "View").Append(": back to start");
-            sb.Append(ps ? "   Touchpad: panel   Options: debug panel" : "   Menu: debug panel");
+            sb.Append(ps ? "   Touchpad: panel   Options: debug mode" : "   Menu: debug mode");
         }
 #endif
     }
@@ -154,7 +155,7 @@ public class BoardStatusHud : MonoBehaviour
         if (receiver != null) sb.Append("\nBlocks on the board: ").Append(receiver.GetAllBlocks().Count);
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nEnter: prompt   F1: hide this panel   L: board debug panel");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (board window, floor grid, test modes)");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;

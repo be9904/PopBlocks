@@ -4,8 +4,10 @@
 //   prompt (BlockBoardReceiver.PromptReceived, the debug panel, or your own UI calling Generate)
 //     -> POST /jobs to python/genserver/genserver.py  (prompt + current board + block roles)
 //     -> poll GET /jobs/<id> about once a second
-//     -> each finished object: download the .fbx (saved into Assets/Generated/Runs/<run>/ and imported; Editor only),
-//        or the shape program (.json) / mesh (.glb) when the server sends those (genserver --no-fbx, or no Blender)
+//     -> each finished object: download the mesh (.glb, or .fbx when the server converts) or the shape program (.json).
+//        In the Editor the .glb / .fbx is also saved in Assets/Generated/Runs/<run>/ and imported (glTFast imports
+//        .glb with its textures), and the object is made from that asset. In a built player the .glb is loaded
+//        directly with glTFast (an .fbx cannot be loaded there).
 //     -> build a hidden template GameObject per block TYPE (e.g. "R1k")
 //     -> BlockBoardSpawner.SetGeneratedPrefab(id, template): every cell with that block shows it,
 //        and blocks placed or moved later use it too (no new generation needed).
@@ -20,6 +22,7 @@ using System.IO;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
+using UnityEngine.Serialization;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
@@ -92,9 +95,13 @@ public class GenerationClient : MonoBehaviour
     public float glbYawDegrees = 180f;
     [Tooltip("Part of the cell footprint a GLB mesh may use")]
     [Range(0.3f, 1f)] public float glbFill = 0.9f;
-    [Tooltip("Project folder for the .fbx files the server sends: <folder>/<run>/<message id>_<block>.fbx, " +
+    [Tooltip("Editor only: keep every .glb / .fbx the server sends in the project (Save Folder) and make the object from " +
+             "that asset. Off = load .glb files directly with glTFast, like a built player")]
+    public bool saveInProject = true;
+    [Tooltip("Project folder for the saved .glb / .fbx files: <folder>/<run>/<message id>_<block>.glb, " +
              "one <run> folder per prompt + board layout (same name as the server's out/runs/<run>/). Must start with Assets/")]
-    public string fbxFolder = "Assets/Generated/Runs";
+    [FormerlySerializedAs("fbxFolder")]
+    public string saveFolder = "Assets/Generated/Runs";
     [Tooltip("Turn FBX meshes about Y before fitting (the server's .fbx files face +Z like the .glb ones)")]
     public float fbxYawDegrees = 180f;
     [Tooltip("Optional: gets the floor colour of the generated scene")]
@@ -118,6 +125,9 @@ public class GenerationClient : MonoBehaviour
     public event Action<string> Finished;
     /// <summary>The job could not run (server down, bad request, no API key ...).</summary>
     public event Action<string> Failed;
+    /// <summary>The scene's floor / wall colours changed (null = none: the room goes back to its own colours).
+    /// PopBlocksRoom paints its floor and walls with them.</summary>
+    public event Action<Color?, Color?> SceneColorsChanged;
 
     public string Status { get; private set; }
     public bool IsBusy { get { return running != null; } }
@@ -297,6 +307,12 @@ public class GenerationClient : MonoBehaviour
         CurrentPrompt = null;
         Title = null;
         Status = "idle";
+        if (FloorColor.HasValue || WallColor.HasValue)
+        {
+            FloorColor = null;
+            WallColor = null;
+            if (SceneColorsChanged != null) SceneColorsChanged(null, null);
+        }
     }
 
     // ------------------------------------------------------------ jobs
@@ -514,14 +530,29 @@ public class GenerationClient : MonoBehaviour
         if (!string.IsNullOrEmpty(title)) Title = title;
         var env = PopJson.Obj(job, "env");
         if (env == null) return;
-        if (PopJson.Has(env, "floor")) FloorColor = GenShapeBuilder.ParseColor(PopJson.Str(env, "floor"));
-        if (PopJson.Has(env, "wall")) WallColor = GenShapeBuilder.ParseColor(PopJson.Str(env, "wall"));
+        Color? floor = FloorColor, wall = WallColor;
+        if (PopJson.Has(env, "floor")) floor = GenShapeBuilder.ParseColor(PopJson.Str(env, "floor"));
+        if (PopJson.Has(env, "wall")) wall = GenShapeBuilder.ParseColor(PopJson.Str(env, "wall"));
+        if (SameColor(floor, FloorColor) && SameColor(wall, WallColor)) return;
+        FloorColor = floor;
+        WallColor = wall;
+        if (logServerMessages)
+            Debug.Log("[Generation] floor / wall colours: " + PopJson.Str(env, "floor", "-") + " / " + PopJson.Str(env, "wall", "-"));
         if (floorRenderer != null && FloorColor.HasValue)
         {
             var m = floorRenderer.material;   // instance, so the shared asset is not changed
             if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", FloorColor.Value);
             else m.color = FloorColor.Value;
         }
+        if (SceneColorsChanged != null) SceneColorsChanged(FloorColor, WallColor);
+    }
+
+    static bool SameColor(Color? a, Color? b)
+    {
+        if (a.HasValue != b.HasValue) return false;
+        if (!a.HasValue) return true;
+        Color x = a.Value, y = b.Value;
+        return Mathf.Abs(x.r - y.r) < 0.002f && Mathf.Abs(x.g - y.g) < 0.002f && Mathf.Abs(x.b - y.b) < 0.002f;
     }
 
     IEnumerator LoadObject(object o, ObjectInfo info, string prompt, int gen)
@@ -547,7 +578,7 @@ public class GenerationClient : MonoBehaviour
             {
                 try
                 {
-                    assetPath = SaveFbx(data, currentRun, url.Substring(url.LastIndexOf('/') + 1));
+                    assetPath = SaveAsset(data, currentRun, url.Substring(url.LastIndexOf('/') + 1));
                     asset = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
                     if (asset == null) error = "Unity could not import " + assetPath + " (see the Console for the FBX importer's message)";
                 }
@@ -555,12 +586,8 @@ public class GenerationClient : MonoBehaviour
             }
             if (asset != null)
             {
-                // extra parent: an FBX from Blender often has a rotation on its root (e.g. -90 on X) that must stay
-                var model = new GameObject(asset.name);
-                model.transform.SetParent(templateRoot, false);
-                Instantiate(asset, model.transform, false).name = asset.name;
-                template = GlbObjectLoader.WrapAndFit(model, name, templateRoot, CellSize, maxHeight, glbFill, fbxYawDegrees,
-                                                      (float)PopJson.Num(o, "height_m", 0));
+                template = GlbObjectLoader.WrapAndFit(InstantiateAsset(asset), name, templateRoot, CellSize, maxHeight, glbFill,
+                                                      fbxYawDegrees, (float)PopJson.Num(o, "height_m", 0));
                 if (logServerMessages) Debug.Log("[Generation] " + info.id + " saved in the project: " + assetPath);
             }
 #else
@@ -603,11 +630,33 @@ public class GenerationClient : MonoBehaviour
             if (data != null)
             {
                 GameObject model = null;
-                yield return GlbObjectLoader.Load(data, url, templateRoot, (go, err) => { model = go; error = err; });
-                if (gen != generation) { if (model != null) Destroy(model); yield break; }
+#if UNITY_EDITOR
+                // keep the .glb in the project: glTFast imports it as a model asset (mesh, textures, materials)
+                if (saveInProject)
+                {
+                    try
+                    {
+                        assetPath = SaveAsset(data, currentRun, url.Substring(url.LastIndexOf('/') + 1));
+                        var asset = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+                        if (asset != null) model = InstantiateAsset(asset);
+                        else Debug.LogWarning("[Generation] glTFast did not import " + assetPath + "; loading the file directly instead");
+                    }
+                    catch (Exception e) { Debug.LogWarning("[Generation] could not save the .glb in the project (" + e.Message + "); loading it directly"); }
+                }
+#endif
+                if (model == null)
+                {
+                    yield return GlbObjectLoader.Load(data, url, templateRoot, (go, err) => { model = go; error = err; });
+                    if (gen != generation) { if (model != null) Destroy(model); yield break; }
+                }
                 if (model != null)
+                {
+                    error = null;
                     template = GlbObjectLoader.WrapAndFit(model, name, templateRoot, CellSize, maxHeight, glbFill, glbYawDegrees,
                                                           (float)PopJson.Num(o, "height_m", 0));
+                    if (logServerMessages && !string.IsNullOrEmpty(assetPath))
+                        Debug.Log("[Generation] " + info.id + " saved in the project: " + assetPath);
+                }
             }
         }
         else error = "no file for kind '" + kind + "'";
@@ -641,10 +690,10 @@ public class GenerationClient : MonoBehaviour
     }
 
 #if UNITY_EDITOR
-    /// <summary>Writes the .fbx into fbxFolder/run/ and imports it now. Returns the asset path (Assets/...).</summary>
-    string SaveFbx(byte[] data, string run, string fileName)
+    /// <summary>Writes a .glb / .fbx into saveFolder/run/ and imports it now. Returns the asset path (Assets/...).</summary>
+    string SaveAsset(byte[] data, string run, string fileName)
     {
-        string root = (fbxFolder ?? "").Trim().Replace('\\', '/').TrimEnd('/');
+        string root = (saveFolder ?? "").Trim().Replace('\\', '/').TrimEnd('/');
         if (root != "Assets" && !root.StartsWith("Assets/")) root = "Assets/Generated/Runs";
         string folder = EnsureAssetFolder(root + "/" + SafeName(string.IsNullOrEmpty(run) ? "unsorted" : run));
         string path = folder + "/" + SafeName(fileName);
@@ -652,6 +701,16 @@ public class GenerationClient : MonoBehaviour
         File.WriteAllBytes(full, data);
         AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
         return path;
+    }
+
+    /// <summary>A copy of an imported model under an extra parent, so the model's own root transform stays as imported
+    /// (an FBX from Blender often has a rotation on its root, e.g. -90 on X).</summary>
+    GameObject InstantiateAsset(GameObject asset)
+    {
+        var holder = new GameObject(asset.name);
+        holder.transform.SetParent(templateRoot, false);
+        Instantiate(asset, holder.transform, false).name = asset.name;
+        return holder;
     }
 
     static string EnsureAssetFolder(string path)

@@ -1,7 +1,8 @@
 // BoardDebugWindow.cs
 // Board signal debug panel for the desktop scene, pinned to the top-right corner of the Game view.
-// L on the keyboard (or Options on a DualSense) shows or hides it; every toggle is logged to the Console
-// ([BoardDebug] panel shown / hidden), so you can tell whether the key reaches Unity.
+// L on the keyboard (or Options on a DualSense) turns debug mode on and off (DebugMode): this panel, the floor grid
+// and cell labels, and the test modes in the prompt bar. Every toggle is logged to the Console
+// ([Debug] debug mode on / off), so you can tell whether the key reaches Unity.
 // It answers "is the board's signal arriving?" and shows what the board reports:
 //
 //   Status   CONNECTED  board1  from 172.20.10.3:49152
@@ -49,7 +50,8 @@ public class BoardDebugWindow : MonoBehaviour
     [Tooltip("Empty = the BlockBoardReceiver on this GameObject, then the first one in the scene")]
     public BlockBoardReceiver receiver;
 
-    [Tooltip("Open the window when Play starts")]
+    [Tooltip("Debug mode on when Play starts: this window, the floor grid and labels, the test modes in the prompt bar. " +
+             "L (or Options on a DualSense) toggles it during Play")]
     public bool show = false;
 
     [Tooltip("How many recent events the window lists")]
@@ -114,6 +116,11 @@ public class BoardDebugWindow : MonoBehaviour
         receiver.ConnectionChanged -= OnConnection;
     }
 
+    void Start()
+    {
+        if (active == this) DebugMode.Set(show, "start");
+    }
+
     void Update()
     {
 #if ENABLE_INPUT_SYSTEM
@@ -134,14 +141,14 @@ public class BoardDebugWindow : MonoBehaviour
         }
     }
 
-    /// <summary>Shows or hides the panel. One key press can be seen twice (Input System and IMGUI); the second is ignored.</summary>
+    /// <summary>Turns debug mode on or off. One key press can be seen twice (Input System and IMGUI); the second is ignored.</summary>
     public void Toggle(string source)
     {
         float now = Time.unscaledTime;
         if (now - lastToggleTime < 0.15f) return;
         lastToggleTime = now;
-        show = !show;
-        Debug.Log("[BoardDebug] panel " + (show ? "shown" : "hidden") + " (" + source + ")");
+        DebugMode.Toggle(source);
+        show = DebugMode.On;   // visible in the Inspector
     }
 
     void OnDestroy()
@@ -230,7 +237,7 @@ public class BoardDebugWindow : MonoBehaviour
             else if (ev.type == EventType.KeyUp) imguiKeyDown = false;
         }
 
-        if (!show)
+        if (!DebugMode.On)
         {
             ScreenUi.Clear(this);
             return;

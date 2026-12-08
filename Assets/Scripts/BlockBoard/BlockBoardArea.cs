@@ -76,6 +76,7 @@ public class BlockBoardArea : MonoBehaviour
 
     Transform visuals;
     Material mat;
+    bool visualsShown = true;
 
     void Awake()
     {
@@ -138,6 +139,16 @@ public class BlockBoardArea : MonoBehaviour
 
     // ------------------------------------------------------------ visuals
 
+    /// <summary>
+    /// Shows or hides the floor visuals (standing zone, tint, outline, grid, cell labels). The desktop FPS scene
+    /// shows them only in debug mode (L, see DebugMode); the mixed reality scene keeps them on.
+    /// </summary>
+    public void SetVisualsVisible(bool on)
+    {
+        visualsShown = on;
+        if (visuals != null) visuals.gameObject.SetActive(on);
+    }
+
     /// <summary>Rebuilds the floor visuals (call after changing size or colors at runtime).</summary>
     public void BuildVisuals()
     {
@@ -173,6 +184,7 @@ public class BlockBoardArea : MonoBehaviour
                     MakeLabel(BoardCoordinates.CellLabel(r, c),
                               new Vector3((c + 0.5f) * cellWorldSize, 0.004f, (r + 0.15f) * cellWorldSize), font);
         }
+        visuals.gameObject.SetActive(visualsShown);
     }
 
     Vector3 P(float x, float z) { return new Vector3(x, 0.003f, z); }
