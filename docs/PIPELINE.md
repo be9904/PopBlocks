@@ -6,6 +6,7 @@
 - **Realistic objects, `photoreal` (GPU machine + Claude API key):** Claude plans the space, FLUX.2 klein draws a photo of the whole space, Claude looks at that photo and writes one product-photo prompt per object, FLUX.2 klein draws each object alone, Claude checks the pictures, and TRELLIS turns each picture into a textured `.glb`. `generate_to_unity.py` puts the meshes into `Assets/Generated/<name>/` and the **PopBlocks > Generated Objects...** window makes prefabs for the spawner (section 4).
 - **`claude`:** Claude API shape programs (boxes, cylinders, spheres, tori in solid colours). No GPU. Unity builds the mesh itself.
 - **Start with `mock`:** fake objects arrive instantly with no API key and no GPU. Run `python genserver.py --mock`, add `GenerationClient` + `GenerationDebugPanel`, press Play, then Generate.
+- **Run folders and FBX:** the server keeps everything of a request in `python/genserver/out/runs/<prompt>__<n>blocks-<layout code>/` (one folder per prompt + board layout): the layout drawing, scene photo, crops, object pictures, `.glb` and `.fbx`, all named `<message id>_...`. When every 3D file of the request is ready, assimp or Blender turns the `.glb` files into `.fbx` and only the `.fbx` files go to Unity, which saves them in `Assets/Generated/Runs/<same folder name>/` and imports them (Unity Editor only, see section 4b).
 - To keep generated objects as project assets, run `python/genserver/to_unity.py`. It writes `.obj` + `.mtl` files (imported with no package) and `.glb` files (need glTFast).
 
 ## 1. How it fits together
@@ -35,7 +36,7 @@
 |---|---|---|---|
 | `claude` (main) | Claude API key (`ANTHROPIC_API_KEY`), internet | shape program `.json` + same mesh as `.glb` | about 20 to 60 s per scene, objects arrive one by one (not measured with the API yet) |
 | `photoreal` (also accepted: `flux_trellis`) | Linux + NVIDIA GPU (about 19 GB), FLUX / TRELLIS packages from `setup_trellis.sh`, Claude API key (without it: template prompts, no art direction or photo check) | textured `.glb` + object photo + concept photo of the space | about 5 to 7 min for 8 types (estimate from the blockstage benchmark: TRELLIS 14 to 38 s per object, FLUX about 1 s per image, plus model loading and Claude calls) |
-| `layout` (also accepted: `flux_layout`) | Linux + NVIDIA GPU, FLUX / TRELLIS packages from `setup_trellis.sh`; Claude key optional (without it the labels come from the block roles) | textured `.glb` per block type, plus `layout` (the board drawn as a gray board with one coloured box per block) and `scene` (FLUX photo of the space made from that drawing) in `scene_files` | not measured yet; about 1 scene photo + 1 picture per type (FLUX) + TRELLIS per type. See `python/genserver/layout_scene.py`; `python3 layout_scene.py --demo` draws an example layout without a GPU |
+| `layout` (also accepted: `flux_layout`) | Linux + NVIDIA GPU, FLUX / TRELLIS packages from `setup_trellis.sh`; Claude key optional (without it the labels come from the block roles) | textured `.glb` per block type, plus `layout` (the board drawn as a gray board with one coloured box per block; all boxes the same size, they only mark where objects stand) and `scene` (FLUX photo of the space made from that drawing) in `scene_files` | not measured yet; about 1 scene photo + 1 picture per type (FLUX) + TRELLIS per type. See `python/genserver/layout_scene.py`; `python3 layout_scene.py --demo` draws an example layout without a GPU |
 | `mock` | nothing | shape program `.json` + `.glb` | 1 s per object (`--mock-delay`) |
 | `mock_glb` | glTFast in Unity | `.glb` sized like TRELLIS output | 1 s per object |
 
@@ -72,6 +73,25 @@ Without an API key, `--claude-backend cli` uses the logged-in `claude` command i
 5. **Unity:** open a scene with a `BlockBoardSpawner` (for example **PopBlocks > Open Offline Demo Scene**), then **PopBlocks > Generated Objects...**, pick the set, press **Make prefabs + apply to spawner**, save the scene, press Play.
    Each object is turned by `Yaw` (default 180: glTF models face +Z, the board's front is −Z), scaled to the real height Claude planned but never wider than `Footprint fill` × cell, and saved as `Assets/Generated/<name>/Prefabs/<id>.prefab`. Old and new ids are mapped both ways (R1k ↔ R6k8, R2k2 ↔ R15k) because the scenario files still use the old ones.
 6. **Look:** for a less "model-like" picture use URP post-processing on the camera with a Global Volume (Tonemapping ACES, a little Bloom), Screen Space Ambient Occlusion on the URP renderer, soft shadows, and environment lighting from a skybox or HDRI. The meshes carry baked colour textures from TRELLIS, so do not override their materials with solid colours.
+
+### 4b. Run folders and FBX delivery
+
+- **Server folder:** `out/runs/<run>/`, where `<run>` is the prompt as a folder name plus the board layout, e.g. `cozy-coffee-shop__4blocks-967885` (`967885` = a short code of which block sits on which cell; the same prompt on a different layout gets a new folder). Change the place with `--runs-out <dir>`. Files are named after the message id Unity sends (`p1208-213405`): `<id>_layout.png`, `<id>_scene.png`, `<id>_crop_<type>.png`, `<id>_object_<type>.png`, `<id>_<type>.glb`, `<id>_<type>.fbx`, `<id>_info.json`.
+- **FBX:** objects of a request stay `running` (`stage: "fbx"`) until all of them are finished. Then every new `.glb` is converted and the objects turn `done` with `kind: "fbx"` and only `files.fbx`. The converter is found in this order: `--blender <path>` (a Blender program, a Python with the `bpy` module, or `assimp`), `blender` on PATH, `bpy` in the server's own Python, `assimp` on PATH. Blender runs `glb_to_fbx.py` once for all files (textures embedded, Y up, front +Z like the `.glb`); assimp runs `assimp export <in>.glb <out>.fbx -ffbx` per file. Without a converter, with `--no-fbx`, or if a conversion fails, the `.glb` / `.json` is sent as before (the server prints a note).
+- Simplest converter, no Blender: `apt-get install -y assimp-utils`, then restart the server (it finds `assimp` by itself). Tested here with assimp 5.3.1 (Ubuntu 24.04): texture embedded, same front direction as the Blender output. The file uses centimetres, so the model is 100x smaller before fitting, which `GenerationClient` corrects anyway (it scales every object to its cell). Older assimp versions (other Ubuntu releases) were not tested.
+- Installing Blender on the server, option 1: the Linux build from blender.org. It needs no particular Python and does not touch the FLUX / TRELLIS packages. Take the newest 4.5 LTS from https://www.blender.org/download/lts/4-5/ (4.5.11 below):
+  ```bash
+  cd ~ && wget https://download.blender.org/release/Blender4.5/blender-4.5.11-linux-x64.tar.xz
+  tar xf blender-4.5.11-linux-x64.tar.xz
+  ~/blender-4.5.11-linux-x64/blender -b --version      # must print the version
+  python3 genserver.py --gpu 0 --host 0.0.0.0 --blender ~/blender-4.5.11-linux-x64/blender
+  ```
+  If `blender -b --version` fails with `error while loading shared libraries`, install the missing library, for example `apt-get install -y libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libgl1 libegl1` (the exact list depends on the image).
+- Option 2: Blender as a Python module (`bpy`). PyPI has Linux wheels only for Python 3.11 (bpy up to 5.0) and 3.13 (bpy 5.1 and newer). bpy 4.5 requires `numpy<2`, so installing it into the FLUX / TRELLIS Python can downgrade numpy there; use a separate Python, for example `uv venv --python 3.11 ~/bpyenv && uv pip install --python ~/bpyenv/bin/python bpy==4.5.17`, then `--blender ~/bpyenv/bin/python`.
+- `glb_to_fbx.py` was tested with bpy 4.2.0 and 4.5.17 (Python module). The Blender program itself (option 1) runs the same code but was not run here.
+- The startup lines show `FBX: blender ...` or `FBX: python ...` when Blender was found. A Blender program is not started at server start, so a missing library only shows up at the first conversion (the server then sends `.glb` and prints a note).
+- **Unity:** `GenerationClient` saves each `.fbx` in `Fbx Folder` (default `Assets/Generated/Runs`)`/<run>/` and imports it with the AssetDatabase, so it works **only in the Unity Editor** (also in Play mode). A built player (Quest) cannot import FBX: start the server with `--no-fbx` for builds. `GeneratedObjectInfo.assetPath` shows where each object was saved. `Fbx Yaw Degrees` turns the models like `Glb Yaw Degrees`.
+- The saved `.fbx` files are tracked by Git LFS (`.gitattributes`). Add `Assets/Generated/Runs/` to `.gitignore` if test runs should not be committed.
 
 ## 5. HTTP protocol (version 1)
 
@@ -114,7 +134,7 @@ Without an API key, `--claude-backend cli` uses the logged-in `claude` command i
 ```
 
 - Job `status`: `queued`, `running`, `done` or `error`. Object `status`: `pending`, `running`, `done` or `error` (with `error` text). `stage` (photoreal only) is `image` or `mesh`. Objects also carry `height_m` (planned real height) and, in photoreal, `image_prompt`. The job carries `scene_urls.concept_png` / `concept_jpg` (photo of the space), `scene_description` and `notes` (skipped steps, redrawn photos).
-- `kind` is `shape` (build from `urls.json`) or `glb` (load `urls.glb`). A job is `done` even if some objects failed. Check each object.
+- `kind` is `fbx` (save `urls.fbx` into the project and import it, Editor only), `shape` (build from `urls.json`) or `glb` (load `urls.glb`). The `POST /jobs` answer and the job carry `run`, the run folder name. A job is `done` even if some objects failed. Check each object.
 - Other endpoints: `GET /health` lists which modes work, `GET /jobs` lists recent jobs, `GET /files/<name>` returns a file.
 
 Shape program file (`kind: "shape"`): `{"label": "...", "prompt": "...", "parts": [...]}`, as in `python/blockstage/SHAPE_SPEC.md`.
@@ -173,7 +193,10 @@ python to_unity.py concept ../blockstage/concepts/tea_house.json --dest ../../As
 | `mode claude off: no API key` | The `ANTHROPIC_API_KEY` set in another terminal is not seen. Open a new terminal after `setx` |
 | "Claude API 401" | Wrong or revoked key |
 | Objects arrive but are pink | The material slots are empty and the URP Lit shader was not found. Assign URP Lit materials to the slots |
-| GLB objects fail with "install glTFast" | Install `com.unity.cloud.gltfast` |
+| GLB objects fail with "install glTFast" | Install `com.unity.cloud.gltfast` (only needed when the server sends `.glb`: `--no-fbx` or no Blender) |
+| "only the Unity Editor can import" an `.fbx` | Built player: start genserver with `--no-fbx` |
+| Server prints `FBX: off (no Blender found ...)` | Install bpy (section 4b) and pass `--blender` |
+| No `out/runs/` folder on the server | The server runs old code: pull, then stop and restart `genserver.py`. The startup lines print the full path of the runs folder |
 | GLB works in the Editor, empty in a Quest build | IL2CPP stripping. Add `Assets/link.xml`: `<linker><assembly fullname="glTFast" preserve="all"/></linker>` |
 | Same objects every time | Cache: same prompt + type + size gives the stored result. Send `no_cache: true` or delete `python/genserver/out/` |
 | Logs | Server console. FLUX/TRELLIS output goes to `python/genserver/out/logs/<job>.log` |
@@ -185,7 +208,9 @@ python to_unity.py concept ../blockstage/concepts/tea_house.json --dest ../../As
   - The cache and follow-up jobs with `style_of`.
   - The Unity scripts against stub Unity classes (C# 7.2): the mesh builder matches the Python mesher on 22 objects, triangle winding was checked by signed volume, and fitting math was checked. `GenerationClient` ran a full prompt → job → objects → spawner → new-type follow-up flow against the real server.
   - Exported `.glb` files load in trimesh.
+  - Run folders and FBX delivery with fake FLUX/TRELLIS and real Blender (bpy 4.2.0): `.fbx` with embedded texture, cached objects not converted twice, fallback to `.glb` without Blender and when a conversion fails.
 - **Not tested yet:**
   - The real Claude API (no key here) and real FLUX/TRELLIS (no GPU here).
   - The scripts inside the Unity Editor, glTFast loading (written against glTFast 6.x docs, through reflection), and URP material setup from code.
   - Unity's OBJ/MTL import, and which way TRELLIS meshes face.
+  - Importing the `.fbx` files in the Unity Editor during Play (AssetDatabase calls checked only against stubs), their materials in URP, and whether they face the same way as the `.glb` version (expected, from the axis settings).

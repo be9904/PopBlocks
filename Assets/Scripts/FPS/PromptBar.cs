@@ -17,7 +17,8 @@
 // With an SSH tunnel: http://127.0.0.1:<the tunnel's local port>, e.g. ssh -N -L 64123:<container IP>:8765 user@server.
 // The "server" field in the bar edits the same value during Play (Play-mode changes are not kept by Unity).
 // Scene without these components: menu PopBlocks > Add Prompt Bar to Open Scene, then save the scene.
-// photoreal and mock_glb objects are .glb meshes and need glTFast (com.unity.cloud.gltfast) to show.
+// Objects arrive as .fbx (saved in Assets/Generated/Runs/<prompt + layout>/, Editor only). Only when the server sends
+// .glb instead (genserver --no-fbx, or no Blender on the server) is glTFast (com.unity.cloud.gltfast) needed.
 //
 // While the bar is open IsTyping is true; the player, the L / F1 keys and other shortcuts ignore the keyboard.
 // The Console shows each step: GenerationClient prints what is sent and what the server answers
@@ -284,9 +285,7 @@ public class PromptBar : MonoBehaviour
         else GUILayout.Label("<color=#FF8080>No GenerationClient in the scene</color>", small);
         GUILayout.EndHorizontal();
 
-        if (client != null && (client.mode == GenerationClient.Mode.photoreal || client.mode == GenerationClient.Mode.mock_glb ||
-                               client.mode == GenerationClient.Mode.layout)
-            && !GlbObjectLoader.IsAvailable)
+        if (client != null && !GlbObjectLoader.IsAvailable && client.Objects.Exists(o => o.error != null && o.error.Contains("glTFast")))
             GUILayout.Label("<color=#FFD24D>glTFast is not installed, so .glb objects cannot be shown. Package Manager > + > " +
                             "Add package by name > com.unity.cloud.gltfast</color>", small);
 

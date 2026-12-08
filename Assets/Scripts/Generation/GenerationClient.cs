@@ -4,7 +4,8 @@
 //   prompt (BlockBoardReceiver.PromptReceived, the debug panel, or your own UI calling Generate)
 //     -> POST /jobs to python/genserver/genserver.py  (prompt + current board + block roles)
 //     -> poll GET /jobs/<id> about once a second
-//     -> each finished object: download the shape program (.json) or mesh (.glb)
+//     -> each finished object: download the .fbx (saved into Assets/Generated/Runs/<run>/ and imported; Editor only),
+//        or the shape program (.json) / mesh (.glb) when the server sends those (genserver --no-fbx, or no Blender)
 //     -> build a hidden template GameObject per block TYPE (e.g. "R1k")
 //     -> BlockBoardSpawner.SetGeneratedPrefab(id, template): every cell with that block shows it,
 //        and blocks placed or moved later use it too (no new generation needed).
@@ -15,9 +16,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 
 public class GenerationClient : MonoBehaviour
 {
@@ -87,6 +92,11 @@ public class GenerationClient : MonoBehaviour
     public float glbYawDegrees = 180f;
     [Tooltip("Part of the cell footprint a GLB mesh may use")]
     [Range(0.3f, 1f)] public float glbFill = 0.9f;
+    [Tooltip("Project folder for the .fbx files the server sends: <folder>/<run>/<message id>_<block>.fbx, " +
+             "one <run> folder per prompt + board layout (same name as the server's out/runs/<run>/). Must start with Assets/")]
+    public string fbxFolder = "Assets/Generated/Runs";
+    [Tooltip("Turn FBX meshes about Y before fitting (the server's .fbx files face +Z like the .glb ones)")]
+    public float fbxYawDegrees = 180f;
     [Tooltip("Optional: gets the floor colour of the generated scene")]
     public Renderer floorRenderer;
 
@@ -309,6 +319,7 @@ public class GenerationClient : MonoBehaviour
     // ---- message ids: p<month><day>-<hour><minute><second>, readable and in time order
     string currentRequestId;
     int followUps;
+    string currentRun;   // server folder name for this prompt + layout, e.g. cozy-coffee-shop__4blocks-3f2a9c
     static string lastIdBase;
     static int sameSecond;
 
@@ -402,6 +413,7 @@ public class GenerationClient : MonoBehaviour
             }
             object accepted = PopJson.Parse(req.downloadHandler.text);
             jobId = PopJson.Str(accepted, "job_id");
+            currentRun = PopJson.Str(accepted, "run", "");
             string reply = PopJson.Str(accepted, "reply", "");
             if (string.IsNullOrEmpty(reply)) reply = "job " + jobId + " accepted";   // older genserver without "reply"
             Status = reply;
@@ -518,10 +530,44 @@ public class GenerationClient : MonoBehaviour
         string kind = PopJson.Str(o, "kind");
         string name = "Gen_" + (string.IsNullOrEmpty(info.messageId) ? "" : info.messageId + "_") + info.id + "_" + (info.label ?? "");
         string sourceFile = "";
+        string assetPath = "";
         GameObject template = null;
         string error = null;
 
-        if (kind == "shape" && urls != null && PopJson.Has(urls, "json"))
+        if (urls != null && PopJson.Has(urls, "fbx"))
+        {
+#if UNITY_EDITOR
+            byte[] data = null;
+            string url = PopJson.Str(urls, "fbx");
+            sourceFile = url;
+            yield return Download(url, (bytes, err) => { data = bytes; error = err; });
+            if (gen != generation) yield break;
+            GameObject asset = null;
+            if (data != null)
+            {
+                try
+                {
+                    assetPath = SaveFbx(data, currentRun, url.Substring(url.LastIndexOf('/') + 1));
+                    asset = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+                    if (asset == null) error = "Unity could not import " + assetPath + " (see the Console for the FBX importer's message)";
+                }
+                catch (Exception e) { error = "could not save the .fbx in the project: " + e.Message; }
+            }
+            if (asset != null)
+            {
+                // extra parent: an FBX from Blender often has a rotation on its root (e.g. -90 on X) that must stay
+                var model = new GameObject(asset.name);
+                model.transform.SetParent(templateRoot, false);
+                Instantiate(asset, model.transform, false).name = asset.name;
+                template = GlbObjectLoader.WrapAndFit(model, name, templateRoot, CellSize, maxHeight, glbFill, fbxYawDegrees,
+                                                      (float)PopJson.Num(o, "height_m", 0));
+                if (logServerMessages) Debug.Log("[Generation] " + info.id + " saved in the project: " + assetPath);
+            }
+#else
+            error = "the server sent an .fbx, which only the Unity Editor can import. For a built player start genserver with --no-fbx";
+#endif
+        }
+        else if (kind == "shape" && urls != null && PopJson.Has(urls, "json"))
         {
             string text = null;
             sourceFile = PopJson.Str(urls, "json");
@@ -582,6 +628,7 @@ public class GenerationClient : MonoBehaviour
         tag.label = info.label;
         tag.mode = mode.ToString();
         tag.file = string.IsNullOrEmpty(sourceFile) ? "" : sourceFile.Substring(sourceFile.LastIndexOf('/') + 1);
+        tag.assetPath = assetPath;
 
         GameObject old;
         templates.TryGetValue(info.id, out old);
@@ -592,6 +639,41 @@ public class GenerationClient : MonoBehaviour
         if (old != null && old != template) Destroy(old);                     // after its copies are gone
         if (ObjectReady != null) ObjectReady(info.id, template);
     }
+
+#if UNITY_EDITOR
+    /// <summary>Writes the .fbx into fbxFolder/run/ and imports it now. Returns the asset path (Assets/...).</summary>
+    string SaveFbx(byte[] data, string run, string fileName)
+    {
+        string root = (fbxFolder ?? "").Trim().Replace('\\', '/').TrimEnd('/');
+        if (root != "Assets" && !root.StartsWith("Assets/")) root = "Assets/Generated/Runs";
+        string folder = EnsureAssetFolder(root + "/" + SafeName(string.IsNullOrEmpty(run) ? "unsorted" : run));
+        string path = folder + "/" + SafeName(fileName);
+        string full = Path.Combine(Path.GetDirectoryName(Application.dataPath), path);
+        File.WriteAllBytes(full, data);
+        AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+        return path;
+    }
+
+    static string EnsureAssetFolder(string path)
+    {
+        string current = "Assets";
+        foreach (string part in path.Split('/'))
+        {
+            if (part == "Assets" || part.Length == 0) continue;
+            string next = current + "/" + part;
+            if (!AssetDatabase.IsValidFolder(next)) AssetDatabase.CreateFolder(current, part);
+            current = next;
+        }
+        return current;
+    }
+
+    static string SafeName(string name)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in name) sb.Append(Array.IndexOf(Path.GetInvalidFileNameChars(), c) >= 0 || c == '/' ? '_' : c);
+        return sb.ToString();
+    }
+#endif
 
     IEnumerator Download(string url, Action<byte[], string> done)
     {

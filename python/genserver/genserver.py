@@ -17,11 +17,13 @@ Endpoints (JSON):
   GET  /files/<name>    a generated file (.json shape program, .glb mesh, .png image)
 """
 import argparse
+import importlib.util
 import itertools
 import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -58,6 +60,38 @@ def missing_gpu_packages(python):
     if r.returncode != 0:
         return None
     return [m for m in r.stdout.strip().split(",") if m]
+
+
+def find_fbx_converter(path):
+    """
+    The .glb -> .fbx tool: ("blender", path) for a Blender program, ("python", path) for a Python with bpy,
+    ("assimp", path) for the assimp command line tool (apt-get install assimp-utils), or None.
+    Without --blender: blender on PATH, else this Python if it has bpy, else assimp on PATH.
+    """
+    if path:
+        path = os.path.expanduser(path)
+        exe = shutil.which(path) or path
+        if not os.path.isfile(exe):
+            log(f"  --blender {path}: not found")
+            return None
+        if os.path.basename(exe).lower().startswith("blender"):
+            return ("blender", exe)
+        if os.path.basename(exe).lower().startswith("assimp"):
+            return ("assimp", exe)
+        r = subprocess.run([exe, "-c", "import bpy"], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            log(f"  --blender {path}: this Python has no bpy module ({(r.stderr or '').strip().splitlines()[-1:]})")
+            return None
+        return ("python", exe)
+    exe = shutil.which("blender")
+    if exe:
+        return ("blender", exe)
+    if importlib.util.find_spec("bpy") is not None:
+        return ("python", sys.executable)
+    exe = shutil.which("assimp")
+    if exe:
+        return ("assimp", exe)
+    return None
 
 
 class Job:
@@ -120,7 +154,8 @@ class Job:
                 objs.append(o)
             done = sum(o["status"] in ("done", "error") for o in objs)
             end = self.finished or time.time()
-            return {"job_id": self.id, "request_id": self.req.get("request_id"), "status": self.status,
+            return {"job_id": self.id, "request_id": self.req.get("request_id"), "run": self.req.get("run_name"),
+                    "status": self.status,
                     "mode": self.req["mode"], "prompt": self.req["prompt"],
                     "title": self.title, "env": self.env, "scene_description": getattr(self, "scene_description", None),
                     "cell_size": self.req["cell_size"], "max_height": self.req["max_height"],
@@ -140,10 +175,13 @@ class Server:
         self.files_dir = os.path.join(self.out_dir, "files")
         self.plans_dir = os.path.join(self.out_dir, "plans")
         self.logs_dir = os.path.join(self.out_dir, "logs")
-        # layout mode: board drawings, scene photos, crops and object pictures pile up here (named <message id>_...);
-        # they are not sent to Unity
-        self.layout_dir = os.path.abspath(a.layout_out) if a.layout_out else os.path.join(self.out_dir, "layout")
-        os.makedirs(self.layout_dir, exist_ok=True)
+        # One folder per prompt + board layout: <out>/runs/<prompt>__<n>blocks-<layout code>/, holding the pictures
+        # (layout drawing, scene photo, crops, object pictures) and the 3D files (.glb, .fbx), all named <message id>_...
+        # Only the 3D files (.fbx, or .glb / .json without Blender) are sent to Unity.
+        self.runs_dir = os.path.abspath(a.runs_out) if a.runs_out else os.path.join(self.out_dir, "runs")
+        os.makedirs(self.runs_dir, exist_ok=True)
+        self.fbx = None if a.no_fbx else find_fbx_converter(a.blender)   # ("blender" | "python", path) or None
+        self.fbx_script = os.path.join(HERE, "glb_to_fbx.py")
         for d in (self.files_dir, self.plans_dir, self.logs_dir):
             os.makedirs(d, exist_ok=True)
         self.blockstage_dir = os.path.abspath(a.blockstage)
@@ -238,6 +276,8 @@ class Server:
         job_id = "j%04d" % next(self.counter)
         if not req.get("request_id"):
             req["request_id"] = job_id   # clients that send no message id
+        req["run_name"] = pipeline.run_name(req)
+        os.makedirs(os.path.join(self.runs_dir, req["run_name"]), exist_ok=True)
         job = Job(job_id, req, types)
         with self.jobs_lock:
             self.jobs[job_id] = job
@@ -410,7 +450,8 @@ class Handler(BaseHTTPRequestHandler):
             d["reply"] = (f"genserver got message {job.req['request_id']} with the prompt {job.req['prompt']!r}: "
                           f"job {job.id}, mode {job.req['mode']}, "
                           f"{len(ids)} object type(s): {', '.join(ids)}"
-                          + (" (mock: fake objects, no AI)" if job.req["mode"] in ("mock", "mock_glb") else ""))
+                          + (" (mock: fake objects, no AI)" if job.req["mode"] in ("mock", "mock_glb") else "")
+                          + f". Files: out/runs/{job.req['run_name']}/")
             log(f"[{job.id}] reply to {self.client_address[0]}: {d['reply']}")
             return self._send(200, d)
         except (ValueError, KeyError, TypeError) as e:
@@ -423,7 +464,11 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = reachable from other devices on the network")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where files, plans and logs go")
-    ap.add_argument("--layout-out", default=None, help="layout mode pictures (default: <out>/layout)")
+    ap.add_argument("--runs-out", default=None, help="one folder per prompt + layout with pictures and 3D files (default: <out>/runs)")
+    ap.add_argument("--blender", default=None,
+                    help="for .glb -> .fbx: a Blender program (blender), a Python with the bpy module, or assimp "
+                         "(default: blender on PATH, else this Python if it has bpy, else assimp on PATH)")
+    ap.add_argument("--no-fbx", action="store_true", help="send .glb / .json to Unity instead of .fbx")
     ap.add_argument("--default-mode", default=None, choices=pipeline.MODES,
                     help="mode when a request names none (default: photoreal with --gpu, else claude)")
     ap.add_argument("--mock", action="store_true", help="answer every request with the mock generator")
@@ -458,6 +503,12 @@ def main():
         log(f"  mode {name:<13} {'OK ' if m['ok'] else 'off'}  {m['info']}")
     if a.mock:
         log("  --mock: every request is answered by the mock generator")
+    log(f"  pictures and 3D files, one folder per prompt + layout: {srv.runs_dir}")
+    if srv.fbx:
+        log(f"  FBX: {srv.fbx[0]} {srv.fbx[1]}  (3D files go to Unity as .fbx)")
+    else:
+        log("  FBX: off (" + ("--no-fbx" if a.no_fbx else "no converter found: install assimp-utils or Blender, or pass --blender <blender | python with bpy | assimp>")
+            + "); 3D files go to Unity as .glb / .json")
     log("  waiting for requests; each one is printed here as  <- METHOD /path from <address>")
     try:
         httpd.serve_forever()

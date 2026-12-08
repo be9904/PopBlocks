@@ -1,11 +1,13 @@
 """Board layout -> FLUX.2 klein scene -> one object photo per block type (the input for TRELLIS image->3D).
 
 Steps (genserver.py runs this for the "layout" mode):
-  1) Draw the board as simple primitives: a gray board and one coloured box per placed block
-     (one colour per block type, box height = the object's real height). Fixed camera from the entrance (R1 side).
-  2) FLUX.2 klein turns that picture into a photo of the space in the prompt's style: same camera, every coloured
-     box replaced by a real piece of furniture of the same size at the same place (the prompt names what each colour is).
-  3) For every block type, the box of one of its blocks is projected into the photo, that part is cut out, and
+  1) Draw the board as simple primitives: a gray board and one coloured box per placed block. All boxes are the
+     same size, like the real blocks; only the colour tells the block type. Fixed camera from the entrance (R1 side).
+  2) FLUX.2 klein turns that picture into a photo of the space in the prompt's style: same camera, and one real object
+     standing on the spot of every coloured box, in its natural size (the boxes only mark positions; the prompt
+     names what each colour is).
+  3) For every block type, the space of one of its blocks (its cell, up to the object's planned height) is projected
+     into the photo, that part is cut out, and
      FLUX.2 klein redraws that object alone on a white background (a product photo, for TRELLIS).
      A type that is not on the board gets an object drawn in the style of the whole photo.
 
@@ -13,7 +15,7 @@ Run with the Python that has torch + diffusers (the one blockstage/models/setup_
   CUDA_VISIBLE_DEVICES=0 python3 layout_scene.py --job job.json
   python3 layout_scene.py --demo [--out DIR]          # no GPU: draws an example layout and the crop boxes only
 
-Pictures go to out_dir (genserver: out/layout/), all named after the message id ("prefix"), so they pile up in order:
+Pictures go to out_dir (genserver: out/runs/<prompt>__<layout>/), all named after the message id ("prefix"), so they pile up in order:
   <id>_layout.png   the board drawing given to FLUX      <id>_scene.png         the FLUX photo of the space
   <id>_crop_<type>.png  the part cut out for each type   <id>_object_<type>.png the object picture given to TRELLIS
   <id>_info.json    prompt, blocks, colours and the prompts used
@@ -58,14 +60,16 @@ EXTRA_COLOURS = [("brown", (140, 90, 50)), ("lime", (150, 205, 50)), ("navy", (3
 BACKGROUND = (226, 226, 230)
 BOARD = (150, 150, 155)
 BOARD_EDGE = (118, 118, 124)
+BLOCK_FOOTPRINT = 0.72   # box width and depth, share of a cell (all blocks the same)
+BLOCK_HEIGHT = 0.72      # box height, share of a cell
 
 SCENE_PROMPT = (
     "Turn this simple colour-coded 3D layout into a photorealistic interior photograph of {concept}. {description} "
-    "Keep exactly the same camera angle, the same floor area and the exact position and footprint of every coloured box. "
-    "Replace every coloured box with one real piece of furniture or object of about the same size, standing exactly where "
-    "the box is: {legend}. Every object must look like the real thing, not like a box or a plinth, with realistic "
-    "materials, textures, details and lighting that suit the style. The gray board becomes a real floor. "
-    "No coloured boxes left, no people, no text.")
+    "Keep exactly the same camera angle and the same floor area. The coloured boxes only mark where objects stand; "
+    "they all have the same size on purpose. Put one real piece of furniture or object on the spot of every coloured "
+    "box, centred on it, in the natural real-world size and shape of that object: {legend}. Every object must look "
+    "like the real thing, not like a box or a plinth, with realistic materials, textures, details and lighting that "
+    "suit the style. The gray board becomes a real floor. No coloured boxes left, no people, no text.")
 OBJECT_PROMPT = (
     "Product photo of the {label} in the centre of the reference photo: the same object with the same shape, "
     "materials and colours, shown alone and whole, three-quarter front view from slightly above, on a plain white "
@@ -168,9 +172,12 @@ def render_layout(job, ss=2):
     W, H = int(job.get("width", 1280)), int(job.get("height", 768))
     rows, cols, cell = int(job["rows"]), int(job["cols"]), float(job["cell"])
     max_h = float(job.get("max_height", 2.8))
+    # planned real heights: not drawn (every box is the same), only used for the room above each box when cropping
     heights = {t["id"]: max(0.1, min(float(t.get("height_m") or 1.0), max_h)) for t in job.get("types", [])}
+    s = cell * BLOCK_FOOTPRINT                    # every block: the same box, like the real blocks
+    box_h = cell * BLOCK_HEIGHT
     bw, bd = cols * cell, rows * cell
-    top = max([heights.get(b["id"], 1.0) for b in job.get("blocks", [])] + [1.0])
+    top = max([heights.get(b["id"], 1.0) for b in job.get("blocks", [])] + [box_h])
     cam = fit_camera(W * ss, H * ss, bw, bd, top)
 
     img = Image.new("RGB", (W * ss, H * ss), BACKGROUND)
@@ -189,21 +196,25 @@ def render_layout(job, ss=2):
 
     # the blocks: far to near (painter's algorithm)
     extra_used = {}
-    s = cell * 0.72
     boxes = []
     for b in job.get("blocks", []):
         r, c = int(b["row"]), int(b["col"])
         cx, cz = (c + 0.5) * cell, (r + 0.5) * cell
-        h = heights.get(b["id"], 1.0)
+        h = box_h
         name, rgb = colour_of(b["id"], extra_used)
         x0, x1, z0, z1 = cx - s / 2, cx + s / 2, cz - s / 2, cz + s / 2
-        corners = [(x, y, z) for x in (x0, x1) for y in (0.0, h) for z in (z0, z1)]
-        uv = [cam.project(p) for p in corners]
+
+        def bbox_of(hx, hz, hy):
+            uv = [cam.project((x, y, z)) for x in (cx - hx, cx + hx) for y in (0.0, hy) for z in (cz - hz, cz + hz)]
+            return [min(p[0] for p in uv) / ss, min(p[1] for p in uv) / ss,
+                    max(p[0] for p in uv) / ss, max(p[1] for p in uv) / ss]
+        box = bbox_of(s / 2, s / 2, h)
+        # where the real object may be in the photo: its cell, up to its planned height (at least the box)
+        room = bbox_of(cell * 0.5, cell * 0.5, max(h, heights.get(b["id"], 1.0)))
         dist = math.dist(cam.eye, (cx, h / 2, cz))
         boxes.append({"id": b["id"], "row": r, "col": c, "cell": cell_name(r, c), "colour": name, "rgb": rgb,
-                      "geom": (x0, x1, 0.0, h, z0, z1), "dist": dist,
-                      "bbox": [min(p[0] for p in uv) / ss, min(p[1] for p in uv) / ss,
-                               max(p[0] for p in uv) / ss, max(p[1] for p in uv) / ss]})
+                      "geom": (x0, x1, 0.0, h, z0, z1), "dist": dist, "bbox": box,
+                      "reach": [min(box[0], room[0]), min(box[1], room[1]), max(box[2], room[2]), max(box[3], room[3])]})
     for bx in sorted(boxes, key=lambda q: -q["dist"]):
         x0, x1, y0, y1, z0, z1 = bx["geom"]
         faces = []
@@ -244,8 +255,8 @@ def pick_boxes(boxes):
     return {tid: v[1] for tid, v in best.items()}
 
 
-def crop_rect(bbox, W, H, pad=0.25, min_size=192):
-    """Square crop around a box (with some room around it), kept inside the picture."""
+def crop_rect(bbox, W, H, pad=0.15, min_size=192):
+    """Square crop around a block's space (its "reach", with some room around it), kept inside the picture."""
     x0, y0, x1, y1 = bbox
     side = max(x1 - x0, y1 - y0) * (1 + 2 * pad)
     side = min(max(side, min_size), W, H)
@@ -301,7 +312,7 @@ def run(job, steps=4, render_only=False):
     if render_only:
         dr = ImageDraw.Draw(layout)
         for tid, b in picked.items():
-            dr.rectangle(crop_rect(b["bbox"], W, H), outline=(0, 0, 0), width=3)
+            dr.rectangle(crop_rect(b.get("reach") or b["bbox"], W, H), outline=(0, 0, 0), width=3)
             dr.text((b["bbox"][0], b["bbox"][1] - 14), f"{tid} {b['cell']}", fill=(0, 0, 0))
         save(layout, os.path.join(out_dir, prefix + "_crops.png"))
         return 0
@@ -347,7 +358,7 @@ def run(job, steps=4, render_only=False):
         try:
             b = picked.get(tid)
             if b is not None:
-                rect = crop_rect(b["bbox"], W, H)
+                rect = crop_rect(b.get("reach") or b["bbox"], W, H)
                 ref = scene.crop(rect)
                 cp = os.path.join(out_dir, f"{prefix}_crop_{tid}.png")
                 save(ref, cp)

@@ -33,6 +33,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -279,41 +280,138 @@ def gpu_env(ctx):
     return env
 
 
-# ---------------------------------------------------------------------------- delivery
+# ---------------------------------------------------------------------------- run folders and delivery
 
-DELIVER_KINDS = ("glb", "json")   # only the 3D files go to Unity; pictures stay on the server
+def slug(text, limit=40):
+    """Prompt -> folder-name part (letters of any language, digits, '-')."""
+    t = re.sub(r"[^\w]+", "-", (text or "").strip().lower(), flags=re.UNICODE).strip("-_")
+    return (t[:limit].rstrip("-_") or "prompt")
 
 
-def deliver(ctx, job, tid, meta):
-    """
-    The object's 3D files under the message id of this request: <message id>_<type id>.glb (or .json),
-    next to the cached files, so Unity (and anyone looking at out/files) can tell which message made them.
-    Returns meta with only those files.
-    """
-    rid = job.req.get("request_id") or job.id
-    out = {}
-    for kind, name in (meta.get("files") or {}).items():
-        if kind not in DELIVER_KINDS:
-            continue
-        src = os.path.join(ctx.files_dir, name)
-        dst_name = f"{rid}_{tid}{os.path.splitext(name)[1]}"
-        dst = os.path.join(ctx.files_dir, dst_name)
-        try:
-            if os.path.exists(dst):
-                os.remove(dst)
-            try:
-                os.link(src, dst)          # no copy when the file system allows it
-            except OSError:
-                shutil.copyfile(src, dst)
-            out[kind] = dst_name
-        except OSError:
-            out[kind] = name               # could not rename: send the cached file
-    return dict(meta, files=out)
+def run_name(req):
+    """One folder per prompt + board layout, e.g. cozy-coffee-shop__6blocks-3f2a9c."""
+    return f"{slug(req['prompt'])}__{len(req['blocks'])}blocks-{key_of('layout', layout_sig(req), req['rows'], req['cols'])[:6]}"
+
+
+def run_dir(ctx, job):
+    d = os.path.join(getattr(ctx, "runs_dir", os.path.join(ctx.out_dir, "runs")), job.req.get("run_name") or run_name(job.req))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _place(src, dst):
+    """dst = src without copying when possible (hard link), else a copy."""
+    if os.path.exists(dst):
+        os.remove(dst)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
 
 
 def finish(ctx, job, tid, **meta):
-    """Marks an object done with its files delivered under the message id."""
-    job.update_obj(tid, status="done", **deliver(ctx, job, tid, meta))
+    """An object's 3D file is ready. It is sent to Unity by deliver_all once every object of the request is done."""
+    job.__dict__.setdefault("pending", {})[tid] = meta
+    job.update_obj(tid, status="running", stage="fbx" if ctx.fbx else "saving",
+                   **{k: v for k, v in meta.items() if k in ("label", "prompt", "image_prompt", "height_m", "cached", "seconds")})
+
+
+def deliver_all(ctx, job):
+    """
+    After all 3D files of the request are saved: copy them into the run folder as <message id>_<type>.glb / .json,
+    turn every .glb into .fbx with Blender (one run for all) or assimp, and send Unity only the .fbx files
+    (as /files/<message id>_<type>.fbx). Without Blender, or if a conversion fails, the .glb / .json is sent.
+    """
+    pend = job.__dict__.get("pending") or {}
+    if not pend:
+        return
+    rid = job.req.get("request_id") or job.id
+    folder = run_dir(ctx, job)
+    log_path = os.path.join(ctx.logs_dir, job.id + ".log")
+
+    def cached(meta, kind):
+        name = (meta.get("files") or {}).get(kind)
+        return os.path.join(ctx.files_dir, name) if name and os.path.isfile(os.path.join(ctx.files_dir, name)) else None
+
+    # 1) the 3D files (and the object picture, if any) into the run folder
+    for tid, meta in pend.items():
+        for kind, tail in (("glb", f"_{tid}.glb"), ("json", f"_{tid}.json"), ("png", f"_object_{tid}.png")):
+            src = cached(meta, kind)
+            dst = os.path.join(folder, rid + tail)
+            if src and not os.path.exists(dst):
+                try:
+                    _place(src, dst)
+                except OSError as e:
+                    job.note(f"could not save {dst}: {e}")
+
+    # 2) .glb -> .fbx (kept next to the cached .glb, so the same object is not converted twice)
+    todo = []
+    if ctx.fbx:
+        for tid, meta in pend.items():
+            glb = cached(meta, "glb")
+            if glb and not os.path.isfile(os.path.splitext(glb)[0] + ".fbx"):
+                todo.append({"in": glb, "out": os.path.splitext(glb)[0] + ".fbx"})
+    if todo:
+        tool, exe = ctx.fbx
+        job.set_message(f"{tool}: {len(todo)} .glb -> .fbx")
+        if tool == "assimp":
+            for t in todo:   # assimp export <in> <out> -ffbx : one file per run, well under a second each
+                try:
+                    r = subprocess.run([exe, "export", t["in"], t["out"], "-ffbx"], capture_output=True, text=True,
+                                       timeout=300)
+                    with open(log_path, "a", encoding="utf-8") as f:
+                        f.write(r.stdout + r.stderr)
+                    if r.returncode != 0 or not os.path.isfile(t["out"]):
+                        tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:]
+                        job.note(f"FBX conversion failed for {os.path.basename(t['in'])}: {tail}")
+                except (OSError, subprocess.SubprocessError) as e:
+                    job.note(f"FBX conversion failed for {os.path.basename(t['in'])}: {e}")
+        else:
+            path = os.path.join(ctx.logs_dir, job.id + "_fbx.json")
+            ctx.save_json(path, todo)
+            cmd = ([exe, "-b", "--factory-startup", "-P", ctx.fbx_script, "--", path] if tool == "blender"
+                   else [exe, ctx.fbx_script, path])
+
+            def on_rec(rec):
+                if not rec.get("ok"):
+                    job.note(f"FBX conversion failed for {os.path.basename(todo[rec['index']]['in'])}: {rec.get('error')}")
+            run_jsonl(cmd, os.environ.copy(), os.path.dirname(ctx.fbx_script), log_path, on_rec)
+
+    # 3) send: .fbx when there is one, else what we have
+    for tid, meta in pend.items():
+        glb = cached(meta, "glb")
+        fbx = os.path.splitext(glb)[0] + ".fbx" if glb else None
+        info = {k: v for k, v in meta.items() if k not in ("files", "status", "stage")}
+        if ctx.fbx and fbx and os.path.isfile(fbx):
+            name = f"{rid}_{tid}.fbx"
+            try:
+                _place(fbx, os.path.join(folder, name))
+                _place(fbx, os.path.join(ctx.files_dir, name))
+                job.update_obj(tid, **dict(info, status="done", stage=None, kind="fbx", files={"fbx": name}))
+                continue
+            except OSError as e:
+                job.note(f"could not place {name}: {e}")
+        if ctx.fbx:
+            job.note(f"{tid}: no .fbx, sending the .glb / .json instead")
+        out = {}
+        for kind in ("glb", "json"):
+            src = cached(meta, kind)
+            if src:
+                name = f"{rid}_{tid}{os.path.splitext(src)[1]}"
+                try:
+                    _place(src, os.path.join(ctx.files_dir, name))
+                    out[kind] = name
+                except OSError:
+                    out[kind] = os.path.basename(src)
+        job.update_obj(tid, **dict(info, status="done", stage=None, files=out))
+
+    # a small record of this message in the run folder (layout mode writes a fuller one itself)
+    info_path = os.path.join(folder, rid + "_info.json")
+    rec = ctx.load_json(info_path) or {"message_id": rid, "prompt": job.req["prompt"], "mode": job.req["mode"],
+                                       "blocks": job.req["blocks"]}
+    rec["delivered"] = {tid: job.obj(tid).get("files") for tid in pend}
+    ctx.save_json(info_path, rec)
+    job.set_message(f"saved in out/runs/{os.path.basename(folder)}/")
 
 
 # ---------------------------------------------------------------------------- the job runner
@@ -333,6 +431,19 @@ def plan_key(concept, req):
 
 
 def run_job(ctx, job):
+    try:
+        _generate(ctx, job)
+    finally:
+        try:
+            deliver_all(ctx, job)
+        except Exception as e:   # never hide the generation error behind a delivery error
+            job.note(f"delivery failed: {type(e).__name__}: {e}")
+            for tid in (job.__dict__.get("pending") or {}):
+                if job.obj(tid)["status"] != "done":
+                    job.update_obj(tid, status="error", stage=None, error=f"delivery failed: {e}")
+
+
+def _generate(ctx, job):
     req, mode, concept = job.req, job.req["mode"], job.req["prompt"]
     types = job.types
     use_cache = not req.get("no_cache")
@@ -612,8 +723,8 @@ def run_layout(ctx, job, concept, plan, todo):
     seed = int(req.get("seed", 0))
     log_path = os.path.join(ctx.logs_dir, job.id + ".log")
     script = os.path.join(os.path.dirname(ctx.flux_script), "layout_scene.py")
-    out_dir = getattr(ctx, "layout_dir", None) or os.path.join(ctx.out_dir, "layout")
-    prefix = req.get("request_id") or job.id     # pictures: <out>/layout/<message id>_layout.png, ..._scene.png ...
+    out_dir = run_dir(ctx, job)
+    prefix = req.get("request_id") or job.id     # pictures: <out>/runs/<run>/<message id>_layout.png, ..._scene.png ...
     spec = {"prompt": concept, "scene_description": plan.get("scene_description", ""), "seed": seed,
             "rows": req["rows"], "cols": req["cols"], "cell": req["cell_size"], "max_height": req["max_height"],
             "out_dir": out_dir, "prefix": prefix,
