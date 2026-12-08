@@ -2,7 +2,8 @@
 // First-person player for the desktop scene (PopBlocks_FPS): walk around the life-size pop-up room.
 //
 // Controls (keyboard + mouse and a gamepad work at the same time)
-//  - Click the Game view to capture the mouse, Esc to release it.
+//  - Click the Game view to capture the mouse, Esc to release it (clicks on on-screen panels do not capture it).
+//  - While the prompt bar is open (PromptBar.IsTyping) keyboard, mouse and gamepad do not move the player.
 //  - Keyboard + mouse: WASD or arrow keys walk, hold Shift to run, Space jumps, mouse looks around,
 //    Backspace goes back to the start point.
 //  - Gamepad, e.g. a PS5 DualSense: left stick walks, click L3 (left stick) to run, X (Cross) jumps,
@@ -201,10 +202,11 @@ public class FirstPersonController : MonoBehaviour
         Keyboard k = Keyboard.current;
         Mouse m = Mouse.current;
         if (k != null && k.escapeKey.wasPressedThisFrame) SetCursorLocked(false);
-        else if (!CursorLocked && m != null && m.leftButton.wasPressedThisFrame) SetCursorLocked(true);
+        else if (!CursorLocked && m != null && m.leftButton.wasPressedThisFrame
+                 && !ScreenUi.ContainsScreenPoint(m.position.ReadValue())) SetCursorLocked(true);   // clicks on panels stay there
 #else
         if (Input.GetKeyDown(KeyCode.Escape)) SetCursorLocked(false);
-        else if (!CursorLocked && Input.GetMouseButtonDown(0)) SetCursorLocked(true);
+        else if (!CursorLocked && Input.GetMouseButtonDown(0) && !ScreenUi.ContainsScreenPoint(Input.mousePosition)) SetCursorLocked(true);
 #endif
     }
 

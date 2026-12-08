@@ -1,8 +1,10 @@
 // PromptBar.cs
 // Prompt input for the desktop FPS scene: type what the pop-up space should be while the game runs.
 //
-//   Enter   open the prompt bar (the player stops and the mouse is freed)
+//   Enter, or a click on the bar   open it and put the text cursor in the field
+//                                  (the player stops: keyboard, mouse and gamepad do not move it; the mouse is free)
 //   Enter   generate (or the Generate button);  Esc  close without generating
+// Esc in the game frees the mouse; then click the bar at the bottom to type.
 //
 // A prompt goes to BlockBoardReceiver.SubmitPrompt, so every listener gets it (PromptReceived).
 // GenerationClient listens there and asks python/genserver/genserver.py for one object per block type
@@ -48,6 +50,7 @@ public class PromptBar : MonoBehaviour
     bool open;
     bool focusPending;
     bool generateClicked;
+    bool openRequested;   // a click on the closed bar; opened in the next Update (not in the middle of a GUI pass)
     float openedAt;
     readonly List<string> history = new List<string>();
     readonly StringBuilder sb = new StringBuilder();
@@ -93,6 +96,7 @@ public class PromptBar : MonoBehaviour
     void OnDisable()
     {
         if (open) Close(false);
+        ScreenUi.Clear(this);
     }
 
     void OnDestroy()
@@ -102,7 +106,19 @@ public class PromptBar : MonoBehaviour
 
     void Update()
     {
-        if (open) return;
+        if (openRequested)
+        {
+            openRequested = false;
+            Open();
+        }
+        if (open)
+        {
+            // keep the mouse free and the player still while typing, whatever else tries to capture it
+            if (Cursor.lockState != CursorLockMode.None) Cursor.lockState = CursorLockMode.None;
+            if (!Cursor.visible) Cursor.visible = true;
+            if (player != null && player.InputEnabled) player.InputEnabled = false;
+            return;
+        }
 #if ENABLE_INPUT_SYSTEM
         Keyboard k = Keyboard.current;
         if (k != null && (k.enterKey.wasPressedThisFrame || k.numpadEnterKey.wasPressedThisFrame)) Open();
@@ -120,11 +136,9 @@ public class PromptBar : MonoBehaviour
         IsTyping = true;
         focusPending = true;
         openedAt = Time.unscaledTime;
-        if (player != null)
-        {
-            player.InputEnabled = false;
-            player.SetCursorLocked(false);
-        }
+        if (player != null) player.InputEnabled = false;
+        Cursor.lockState = CursorLockMode.None;
+        Cursor.visible = true;
 #if ENABLE_INPUT_SYSTEM
         if (Keyboard.current != null) Keyboard.current.SetIMEEnabled(true);   // Korean and other IME input in the field
 #endif
@@ -167,18 +181,28 @@ public class PromptBar : MonoBehaviour
         float w = Mathf.Min(900f, Screen.width - 40f);
         float x = (Screen.width - w) * 0.5f;
 
+        Event ev = Event.current;
         if (!open)
         {
             string closedStatus = StatusLine();
-            string text = (closedStatus.Length > 0 ? closedStatus + "\n" : "") + "<b>Enter</b>: type a prompt";
+            string text = (closedStatus.Length > 0 ? closedStatus + "\n" : "") +
+                          "<b>Enter</b> or <b>click here</b>: type a prompt   (Esc frees the mouse)";
             var content = new GUIContent(text);
             float h = hint.CalcHeight(content, w);
-            GUI.Box(new Rect(x, Screen.height - h - 16f, w, h), content, hint);
+            Rect hintRect = new Rect(x, Screen.height - h - 16f, w, h);
+            ScreenUi.Set(this, hintRect);
+            if (ev.type == EventType.MouseDown && ev.button == 0 && hintRect.Contains(ev.mousePosition) && !CursorIsLocked())
+            {
+                ev.Use();
+                openRequested = true;
+                return;
+            }
+            GUI.Box(hintRect, content, hint);
             return;
         }
 
         // keys first, before the text field uses them
-        Event e = Event.current;
+        Event e = ev;
         if (e.type == EventType.KeyDown)
         {
             if ((e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter) && Time.unscaledTime - openedAt > 0.2f)
@@ -233,6 +257,11 @@ public class PromptBar : MonoBehaviour
         if (history.Count > 0) GUILayout.Label("recent: " + string.Join("  |  ", history.ToArray()), small);
 
         GUILayout.EndVertical();
+        if (ev.type == EventType.Repaint)
+        {
+            Rect r = GUILayoutUtility.GetLastRect();
+            ScreenUi.Set(this, new Rect(x + r.x, r.y, r.width, r.height));
+        }
         GUILayout.EndArea();
 
         if (generateClicked)
@@ -241,6 +270,9 @@ public class PromptBar : MonoBehaviour
             Close(true);
         }
     }
+
+    // With the mouse captured (looking around) a click lands in the screen centre, not on the bar.
+    static bool CursorIsLocked() { return Cursor.lockState == CursorLockMode.Locked; }
 
     // "photoreal  'cozy book cafe'  running: 3 / 8 ready  (R4k7 shelf: trellis)"
     string StatusLine()

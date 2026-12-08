@@ -105,6 +105,7 @@ public class BoardDebugWindow : MonoBehaviour
 
     void OnDisable()
     {
+        ScreenUi.Clear(this);
         if (active == this) active = null;
         if (receiver == null) return;
         receiver.BlockPlaced -= OnPlaced;
@@ -229,15 +230,25 @@ public class BoardDebugWindow : MonoBehaviour
             else if (ev.type == EventType.KeyUp) imguiKeyDown = false;
         }
 
-        if (!show) return;
+        if (!show)
+        {
+            ScreenUi.Clear(this);
+            return;
+        }
         SetupStyles();
 
         // Pinned to the top-right corner of the Game view
         float w = Mathf.Min(PanelWidth, Screen.width);
-        GUILayout.BeginArea(new Rect(Screen.width - w, 0f, w, Screen.height));
+        float x = Screen.width - w;
+        GUILayout.BeginArea(new Rect(x, 0f, w, Screen.height));
         GUILayout.BeginVertical(panel, GUILayout.Width(w));
         DrawContents(w);
         GUILayout.EndVertical();
+        if (Event.current.type == EventType.Repaint)
+        {
+            Rect r = GUILayoutUtility.GetLastRect();
+            ScreenUi.Set(this, new Rect(x + r.x, r.y, r.width, r.height));   // clicks here stay on the panel
+        }
         GUILayout.EndArea();
     }
 
