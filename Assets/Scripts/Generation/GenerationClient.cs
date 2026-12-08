@@ -43,7 +43,7 @@ public class GenerationClient : MonoBehaviour
              "http://127.0.0.1:64123 for  ssh -N -L 64123:<container IP>:8765 user@server. Server on this PC: http://127.0.0.1:8765. " +
              "\"127.0.0.1:64123\" works too. Can be changed during Play (used from the next prompt). " +
              "Right-click this component > Check server (/health) to test it.")]
-    public string serverUrl = "http://127.0.0.1:8765";
+    public string serverUrl = "http://127.0.0.1:64123";
     [Tooltip("photoreal = FLUX + TRELLIS textured meshes (GPU server). claude = Claude API shape programs. mock / mock_glb = fake objects for testing")]
     public Mode mode = Mode.photoreal;
     [Tooltip("Optional Claude model id, e.g. claude-opus-5-5. Empty = the server's default")]
