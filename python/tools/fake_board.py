@@ -27,7 +27,8 @@ import threading
 import time
 
 ROWS, COLS = 6, 4
-BLOCKS = {"R1k": 2498, "R2k2": 2256, "R3k3": 2101, "R4k7": 1878, "R10k": 1387, "R22k": 873, "R47k": 495, "R100k": 259}
+# The final 8 blocks and their voltages, same as the BLOCKS table in the firmware
+BLOCKS = {"R3k3": 2101, "R4k7": 1878, "R6k8": 1647, "R10k": 1387, "R15k": 1113, "R22k": 873, "R47k": 495, "R100k": 259}
 DATA_PORT, CTRL_PORT = 5005, 5006
 SUB_TIMEOUT = 10.0
 

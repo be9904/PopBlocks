@@ -39,7 +39,10 @@ public class GenerationClient : MonoBehaviour
     }
 
     [Header("Server (python/genserver/genserver.py)")]
-    [Tooltip("http://127.0.0.1:8765 when the server runs on this PC. From a headset: the PC's LAN IP")]
+    [Tooltip("Where prompts go. Through an SSH tunnel: http://127.0.0.1:<the tunnel's local port>, for example " +
+             "http://127.0.0.1:64123 for  ssh -N -L 64123:<container IP>:8765 user@server. Server on this PC: http://127.0.0.1:8765. " +
+             "\"127.0.0.1:64123\" works too. Can be changed during Play (used from the next prompt). " +
+             "Right-click this component > Check server (/health) to test it.")]
     public string serverUrl = "http://127.0.0.1:8765";
     [Tooltip("photoreal = FLUX + TRELLIS textured meshes (GPU server). claude = Claude API shape programs. mock / mock_glb = fake objects for testing")]
     public Mode mode = Mode.photoreal;
@@ -116,6 +119,45 @@ public class GenerationClient : MonoBehaviour
     Coroutine running;
     int generation;
     string styleJobId;
+
+    /// <summary>serverUrl cleaned up: "127.0.0.1:64123" → "http://127.0.0.1:64123", no trailing slash.</summary>
+    public string ServerBaseUrl { get { return NormalizeUrl(serverUrl); } }
+
+    public static string NormalizeUrl(string url)
+    {
+        url = (url ?? "").Trim().TrimEnd('/');
+        if (url.Length > 0 && !url.Contains("://")) url = "http://" + url;
+        return url;
+    }
+
+    /// <summary>
+    /// Asks the server for /health (3 s timeout) and logs the answer. Works in Edit and Play mode.
+    /// Inspector: right-click the Generation Client component > Check server (/health).
+    /// </summary>
+    [ContextMenu("Check server (/health)")]
+    public void CheckServer()
+    {
+        string url = ServerBaseUrl + "/health";
+        try
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Timeout = 3000;
+            req.ReadWriteTimeout = 3000;
+            req.Proxy = null;
+            using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+            using (var reader = new System.IO.StreamReader(resp.GetResponseStream()))
+            {
+                string body = reader.ReadToEnd();
+                if (body.Length > 400) body = body.Substring(0, 400) + " ...";
+                Debug.Log("[Generation] server OK at " + ServerBaseUrl + "\n" + body);
+            }
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[Generation] server not reachable at " + url + ": " + e.Message +
+                             "\nIs genserver.py running, and is the SSH tunnel open on this port?");
+        }
+    }
 
     /// <summary>Template of a block type, or null.</summary>
     public GameObject GetTemplate(string id)
@@ -302,7 +344,7 @@ public class GenerationClient : MonoBehaviour
         string prompt = CurrentPrompt;
         Status = "sending request";
         if (Started != null) Started(prompt);
-        string baseUrl = serverUrl.TrimEnd('/');
+        string baseUrl = ServerBaseUrl;
 
         string jobId = null;
         using (var req = new UnityWebRequest(baseUrl + "/jobs", "POST"))

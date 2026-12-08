@@ -13,10 +13,15 @@
 //
 // If the scene has no GenerationClient, one is added with the pop-up roles of the final 8 blocks,
 // photoreal mode (FLUX + TRELLIS on the GPU server) and a 2.8 m height limit.
-// The server is reached at GenerationClient.serverUrl (http://127.0.0.1:8765 through the SSH tunnel).
+// Where the prompt goes: Generation Client > Server Url in the Inspector (the one place to set it).
+// With an SSH tunnel: http://127.0.0.1:<the tunnel's local port>, e.g. ssh -N -L 64123:<container IP>:8765 user@server.
+// The "server" field in the bar edits the same value during Play (Play-mode changes are not kept by Unity).
+// Scene without these components: menu PopBlocks > Add Prompt Bar to Open Scene, then save the scene.
 // photoreal and mock_glb objects are .glb meshes and need glTFast (com.unity.cloud.gltfast) to show.
 //
 // While the bar is open IsTyping is true; the player, the L / F1 keys and other shortcuts ignore the keyboard.
+// Every step is logged to the Console ([Prompt] sending / accepted by the server as job ... / object ready / done),
+// so the link to the server can be checked without an API key: start the server with --mock.
 
 using System.Collections.Generic;
 using System.Text;
@@ -45,6 +50,7 @@ public class PromptBar : MonoBehaviour
     public float maxHeight = 2.8f;
 
     const string FieldName = "PopBlocksPromptField";
+    const string ServerFieldName = "PopBlocksServerField";
     static readonly string[] ModeNames = { "photoreal", "claude", "mock", "mock_glb" };
 
     bool open;
@@ -54,7 +60,7 @@ public class PromptBar : MonoBehaviour
     float openedAt;
     readonly List<string> history = new List<string>();
     readonly StringBuilder sb = new StringBuilder();
-    GUIStyle field, label, small, panel, hint;
+    GUIStyle field, label, small, panel, hint, smallField;
     Texture2D panelBg;
     Font font;
 
@@ -75,7 +81,10 @@ public class PromptBar : MonoBehaviour
             client.maxHeight = maxHeight;
             client.roles = PopupRoles();
         }
+        if (client != null) Debug.Log("[Prompt] generation server: " + client.ServerBaseUrl +
+                                      "  (Inspector: Generation Client > Server Url)");
     }
+
 
     /// <summary>What the final 8 blocks stand for in the pop-up store (hints for the AI).</summary>
     public static List<GenerationClient.BlockRole> PopupRoles()
@@ -93,11 +102,32 @@ public class PromptBar : MonoBehaviour
         };
     }
 
+    void OnEnable()
+    {
+        if (client == null) return;
+        client.Started += OnStarted;
+        client.ObjectReady += OnObjectReady;
+        client.Finished += OnFinished;
+        client.Failed += OnFailed;
+    }
+
     void OnDisable()
     {
         if (open) Close(false);
         ScreenUi.Clear(this);
+        if (client == null) return;
+        client.Started -= OnStarted;
+        client.ObjectReady -= OnObjectReady;
+        client.Finished -= OnFinished;
+        client.Failed -= OnFailed;
     }
+
+    // ---- Console log of each step, to check the link to python/genserver
+    string loggedJob;
+    void OnStarted(string p) { Debug.Log("[Prompt] sending to " + client.serverUrl + " (mode " + client.mode + "): " + p); }
+    void OnObjectReady(string id, GameObject template) { Debug.Log("[Prompt] object ready: " + id); }
+    void OnFinished(string jobId) { Debug.Log("[Prompt] job " + jobId + " finished: " + client.Status); }
+    void OnFailed(string message) { Debug.LogWarning("[Prompt] failed: " + message); }
 
     void OnDestroy()
     {
@@ -106,6 +136,11 @@ public class PromptBar : MonoBehaviour
 
     void Update()
     {
+        if (client != null && !string.IsNullOrEmpty(client.LastJobId) && client.LastJobId != loggedJob)
+        {
+            loggedJob = client.LastJobId;
+            Debug.Log("[Prompt] the server accepted the prompt as job " + loggedJob);
+        }
         if (openRequested)
         {
             openRequested = false;
@@ -147,6 +182,7 @@ public class PromptBar : MonoBehaviour
     public void Close(bool submit)
     {
         if (!open) return;
+        if (client != null) client.serverUrl = GenerationClient.NormalizeUrl(client.serverUrl);
         if (submit) Submit(prompt);
         open = false;
         IsTyping = false;
@@ -167,6 +203,7 @@ public class PromptBar : MonoBehaviour
         if (history.Count > 5) history.RemoveAt(0);
         Debug.Log("[Prompt] " + text);
 
+        if (client != null) client.serverUrl = GenerationClient.NormalizeUrl(client.serverUrl);
         bool handledByClient = client != null && client.generateOnPrompt && receiver != null;
         if (receiver != null) receiver.SubmitPrompt(text, "user");
         if (!handledByClient && client != null) client.Generate(text);
@@ -208,8 +245,12 @@ public class PromptBar : MonoBehaviour
             if ((e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter) && Time.unscaledTime - openedAt > 0.2f)
             {
                 e.Use();
-                Close(true);
-                return;
+                if (GUI.GetNameOfFocusedControl() == ServerFieldName) focusPending = true;   // done with the address
+                else
+                {
+                    Close(true);
+                    return;
+                }
             }
             if (e.keyCode == KeyCode.Escape)
             {
@@ -223,7 +264,8 @@ public class PromptBar : MonoBehaviour
         GUILayout.FlexibleSpace();
         GUILayout.BeginVertical(panel);
 
-        GUILayout.Label("<b>Prompt</b>   describe the pop-up space, e.g. \"cozy book cafe with warm wood and plants\"", small);
+        GUILayout.Label("<b>Prompt</b>   describe the pop-up space, e.g. \"cozy book cafe with warm wood and plants\"" +
+                        "      Enter: generate   Esc: cancel", small);
         GUILayout.BeginHorizontal();
         GUI.SetNextControlName(FieldName);
         prompt = GUILayout.TextField(prompt ?? "", 300, field, GUILayout.Height(36f));
@@ -238,13 +280,14 @@ public class PromptBar : MonoBehaviour
         GUILayout.BeginHorizontal();
         if (client != null)
         {
-            client.mode = (GenerationClient.Mode)GUILayout.Toolbar((int)client.mode, ModeNames, GUILayout.Width(380f));
-            if (GUILayout.Button("Clear objects", GUILayout.Width(110f))) client.ClearGenerated();
-            GUILayout.Label("server " + client.serverUrl, small);
+            client.mode = (GenerationClient.Mode)GUILayout.Toolbar((int)client.mode, ModeNames, GUILayout.Width(330f));
+            if (GUILayout.Button("Clear objects", GUILayout.Width(100f))) client.ClearGenerated();
+            GUILayout.Space(10f);
+            GUILayout.Label("server", small, GUILayout.Width(42f));
+            GUI.SetNextControlName(ServerFieldName);
+            client.serverUrl = GUILayout.TextField(client.serverUrl ?? "", 200, smallField, GUILayout.MinWidth(200f));
         }
         else GUILayout.Label("<color=#FF8080>No GenerationClient in the scene</color>", small);
-        GUILayout.FlexibleSpace();
-        GUILayout.Label("Enter: generate   Esc: cancel", small);
         GUILayout.EndHorizontal();
 
         if (client != null && (client.mode == GenerationClient.Mode.photoreal || client.mode == GenerationClient.Mode.mock_glb)
@@ -328,6 +371,10 @@ public class PromptBar : MonoBehaviour
         small = new GUIStyle(label);
         small.fontSize = 12;
         small.normal.textColor = new Color(0.70f, 0.70f, 0.70f);
+
+        smallField = new GUIStyle(GUI.skin.textField);
+        smallField.fontSize = 13;
+        smallField.padding = new RectOffset(6, 6, 3, 3);
 
         hint = new GUIStyle(panel);
         hint.richText = true;

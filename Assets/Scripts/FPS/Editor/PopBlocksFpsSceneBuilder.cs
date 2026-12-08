@@ -49,6 +49,52 @@ public static class PopBlocksFpsSceneBuilder
         Build(true);
     }
 
+    /// <summary>
+    /// Adds PromptBar and a GenerationClient (Server Url in its Inspector) to the BlockBoard object
+    /// of the open scene, without rebuilding it. Save the scene afterwards.
+    /// </summary>
+    [MenuItem("PopBlocks/Add Prompt Bar to Open Scene")]
+    public static void AddPromptBarToOpenScene()
+    {
+        if (EditorApplication.isPlaying)
+        {
+            EditorUtility.DisplayDialog("Add Prompt Bar", "Stop Play first; changes made during Play are not kept.", "OK");
+            return;
+        }
+        var receiver = Object.FindFirstObjectByType<BlockBoardReceiver>();
+        if (receiver == null)
+        {
+            EditorUtility.DisplayDialog("Add Prompt Bar", "The open scene has no BlockBoardReceiver (BlockBoard object).", "OK");
+            return;
+        }
+        GameObject go = receiver.gameObject;
+
+        var gen = Object.FindFirstObjectByType<GenerationClient>();
+        if (gen == null)
+        {
+            gen = Undo.AddComponent<GenerationClient>(go);
+            gen.receiver = receiver;
+            gen.spawner = Object.FindFirstObjectByType<BlockBoardSpawner>();
+            gen.mode = GenerationClient.Mode.photoreal;
+            gen.maxHeight = 2.8f;
+            gen.roles = PromptBar.PopupRoles();
+            EditorUtility.SetDirty(gen);
+        }
+        var bar = Object.FindFirstObjectByType<PromptBar>();
+        if (bar == null)
+        {
+            bar = Undo.AddComponent<PromptBar>(go);
+            bar.receiver = receiver;
+            bar.client = gen;
+            bar.player = Object.FindFirstObjectByType<FirstPersonController>();
+            EditorUtility.SetDirty(bar);
+        }
+        EditorSceneManager.MarkSceneDirty(go.scene);
+        Selection.activeGameObject = bar.gameObject;
+        Debug.Log("[PopBlocks] Prompt Bar and Generation Client are on '" + bar.gameObject.name +
+                  "'. Set Generation Client > Server Url (e.g. http://127.0.0.1:64123), then save the scene (Ctrl+S).");
+    }
+
     static void Build(bool ask)
     {
         if (ask && AssetDatabase.LoadAssetAtPath<SceneAsset>(ScenePath) != null &&
