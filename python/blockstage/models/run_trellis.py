@@ -147,6 +147,11 @@ def main():
             outputs["gaussian"][0], outputs["mesh"][0],
             simplify=args.simplify, texture_size=args.texture_size, verbose=args.verbose,
         )
+        # TRELLIS writes no metallic value, and glTF's default is 1 (bare metal): the objects render dark in Unity and
+        # other viewers. They are not metal, so write 0. (Unity's GeneratedLook.cs also fixes older files.)
+        material = getattr(glb.visual, "material", None)
+        if material is not None and hasattr(material, "metallicFactor"):
+            material.metallicFactor = 0.0
         out = job["out"]
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         glb.export(out)

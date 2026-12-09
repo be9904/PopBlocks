@@ -2,6 +2,7 @@
 """PopBlocks generation server: Unity -> HTTP -> AI models -> object files -> Unity.
 
   python genserver.py --gpu 0            # GPU machine: "photoreal" (FLUX.2 klein + TRELLIS, Claude art direction)
+  python genserver.py --gpu 2            # the same on GPU 2 (numbers as in nvidia-smi; --list-gpus shows them)
   python genserver.py                    # no GPU: "claude" shape programs and the mock modes
   python genserver.py --mock             # every request uses the mock generator (no key, no GPU)
   python genserver.py --host 0.0.0.0     # reachable from other devices (no login: prefer an SSH tunnel)
@@ -62,9 +63,44 @@ def missing_gpu_packages(python):
     return [m for m in r.stdout.strip().split(",") if m]
 
 
+def gpu_list():
+    """GPUs as nvidia-smi numbers them: [{"index", "name", "used", "total", "uuid"}] (memory in MiB), or None when
+    nvidia-smi is missing or fails."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,uuid",
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    gpus = []
+    for line in r.stdout.strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) >= 5:
+            gpus.append({"index": p[0], "name": p[1], "used": p[2], "total": p[3], "uuid": p[4]})
+    return gpus
+
+
+def pick_gpu(value, gpus):
+    """--gpu value -> (CUDA_VISIBLE_DEVICES value, nvidia-smi entry or None, error or None).
+    Takes the number nvidia-smi shows ("1", also "cuda:1") or a GPU UUID. Without nvidia-smi the value is used as is."""
+    v = (value or "").strip()
+    if v.lower().startswith("cuda:"):
+        v = v[5:]
+    if "," in v:
+        return None, None, f"--gpu {value}: give one GPU (FLUX and TRELLIS run one after the other on it)"
+    if gpus is None:
+        return v, None, None
+    for g in gpus:
+        if v in (g["index"], g["uuid"]):
+            return v, g, None
+    shown = "; ".join(f'{g["index"]} = {g["name"]}' for g in gpus) or "none"
+    return None, None, f"--gpu {value}: nvidia-smi has no such GPU (it shows: {shown})"
+
+
 def visible_gpus(python, gpu):
     """How many CUDA GPUs torch sees with CUDA_VISIBLE_DEVICES=gpu (None if it cannot tell)."""
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), CUDA_DEVICE_ORDER="PCI_BUS_ID")
     try:
         r = subprocess.run([python, "-c", "import torch; print(torch.cuda.device_count())"], capture_output=True,
                            text=True, timeout=120, env=env)
@@ -212,6 +248,7 @@ class Server:
         self.trellis_script = a.trellis_script or os.path.join(models, "run_trellis.py")
         self.flux_script = a.flux_script or os.path.join(HERE, "flux_image.py")
         self.gpu = a.gpu
+        self.gpu_name = (a.gpu_info or {}).get("name", "")
         self.parallel = a.parallel
         self.mock_delay = a.mock_delay
         self.check_images = not a.no_check_images
@@ -280,7 +317,8 @@ class Server:
             gpu_ok, gpu_why = False, (f"{self.trellis_python} has no {', '.join(self.trellis_missing)} "
                                       f"(run blockstage/models/setup_trellis.sh with this Python)")
         else:
-            gpu_ok, gpu_why = True, f"GPU {self.gpu}, {self.trellis_python}, {os.path.basename(self.trellis_script)}"
+            name = f" ({self.gpu_name})" if self.gpu_name else ""
+            gpu_ok, gpu_why = True, f"GPU {self.gpu}{name}, {self.trellis_python}, {os.path.basename(self.trellis_script)}"
         return {"photoreal": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
                 "layout": {"ok": gpu_ok, "info": "scene photo from the board layout; " + gpu_why +
                            ("" if ok else "; labels from the block roles (no Claude)")},
@@ -507,7 +545,10 @@ def main():
     ap.add_argument("--api-base", default="https://api.anthropic.com")
     ap.add_argument("--parallel", type=int, default=4, help="objects modelled at the same time (Claude calls)")
     ap.add_argument("--blockstage", default=os.path.join(HERE, "..", "blockstage"))
-    ap.add_argument("--gpu", default=os.environ.get("CUDA_VISIBLE_DEVICES", ""), help="GPU index for flux_trellis")
+    ap.add_argument("--gpu", default=os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+                    help="which GPU runs FLUX / TRELLIS (photoreal, layout): its number in nvidia-smi, e.g. --gpu 2, "
+                         "or its UUID (default: $CUDA_VISIBLE_DEVICES; none = no GPU modes)")
+    ap.add_argument("--list-gpus", action="store_true", help="print the GPUs (numbers as --gpu takes them) and exit")
     ap.add_argument("--trellis-python", default=None,
                     help="Python with FLUX / TRELLIS installed (default: blockstage/models/.venv/bin/python "
                          "if it exists, else the Python running genserver)")
@@ -519,6 +560,19 @@ def main():
     ap.add_argument("--no-check-images", action="store_true", help="photoreal: skip Claude's check of the object photos")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
+    a.gpu_info = None
+    if a.list_gpus or a.gpu:
+        gpus = gpu_list()
+        if a.list_gpus:
+            if gpus is None:
+                print("nvidia-smi is missing or failed: no GPU list")
+            for g in gpus or []:
+                print(f'--gpu {g["index"]}   {g["name"]}   {g["used"]} / {g["total"]} MiB in use   {g["uuid"]}')
+            return
+        a.gpu, a.gpu_info, err = pick_gpu(a.gpu, gpus)
+        if err:
+            log("error: " + err)
+            sys.exit(2)
     if a.default_mode is None:
         a.default_mode = "photoreal" if a.gpu else "claude"
 
@@ -527,6 +581,17 @@ def main():
     httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     httpd.daemon_threads = True
     log(f"PopBlocks genserver on http://{a.host}:{a.port}   (out: {srv.out_dir})")
+    if a.gpu_info:
+        g = a.gpu_info
+        log(f"  GPU {g['index']}: {g['name']}, {g['used']} / {g['total']} MiB in use (numbered as in nvidia-smi)")
+        try:
+            if float(g["used"]) > 0.5 * float(g["total"]):
+                log("  warning: more than half of this GPU's memory is in use by other processes; FLUX / TRELLIS may "
+                    "run out of memory (pick another one with --gpu, see --list-gpus)")
+        except ValueError:
+            pass
+    elif a.gpu:
+        log(f"  GPU {a.gpu} (nvidia-smi not found, so not checked)")
     for name, m in srv.modes().items():
         log(f"  mode {name:<13} {'OK ' if m['ok'] else 'off'}  {m['info']}")
     if a.mock:

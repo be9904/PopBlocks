@@ -298,6 +298,7 @@ def gpu_env(ctx):
         raise GenError(f"FLUX / TRELLIS python not found: {ctx.trellis_python} (see blockstage/models/setup_trellis.sh)")
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ctx.gpu
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"   # GPU numbers as in nvidia-smi (CUDA's own order can differ)
     return env
 
 

@@ -40,6 +40,7 @@ public class BoardStatusHud : MonoBehaviour
     public bool autoAddPromptBar = true;
 
     readonly List<string> lines = new List<string>();
+    BlockBoardSpawner spawner;
     readonly StringBuilder sb = new StringBuilder();
     bool everConnected;
     bool hinted;
@@ -159,9 +160,17 @@ public class BoardStatusHud : MonoBehaviour
         else sb.Append("<color=#ffd060>Waiting for the board</color> on UDP ").Append(receiver.listenPort);
 
         if (receiver != null) sb.Append("\nBlocks on the board: ").Append(receiver.GetAllBlocks().Count);
+        if (spawner == null) spawner = FindFirstObjectByType<BlockBoardSpawner>();
+        if (spawner != null && spawner.SceneRegistered)
+        {
+            if (spawner.FloatingCount > 0) sb.Append("   lifted (floating): ").Append(spawner.FloatingCount);
+            List<string> extra = spawner.NotShownBlocks();
+            if (extra.Count > 0)
+                sb.Append("\n<color=#ffd060>Not in this scene (shows nothing):</color> ").Append(string.Join(", ", extra.ToArray()));
+        }
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;

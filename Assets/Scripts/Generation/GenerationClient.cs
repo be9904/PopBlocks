@@ -12,8 +12,12 @@
 //     -> BlockBoardSpawner.SetGeneratedPrefab(id, template): every cell with that block shows it,
 //        and blocks placed or moved later use it too (no new generation needed).
 //
-// A block type placed after the prompt that has no object yet is generated automatically in the
-// same style (generateNewTypes). Only one job runs at a time; a new prompt replaces the old one.
+// The blocks on the board when a prompt is sent are the scene's blocks (BlockBoardSpawner.RegisterBoard): a block
+// put down later that was not there shows nothing and is not generated. Lifted scene blocks float and move to
+// where they are put down (see BlockBoardSpawner). With the spawner's Only Registered Blocks off, a block type placed
+// after the prompt that has no object yet is generated in the same style (generateNewTypes).
+// Mesh objects (.glb / .fbx) get GeneratedLook: metallic 0, brighter colour from dark photos, neon glow (see that file).
+// Only one job runs at a time; a new prompt replaces the old one.
 
 using System;
 using System.Collections;
@@ -72,7 +76,8 @@ public class GenerationClient : MonoBehaviour
     [Header("When to generate")]
     [Tooltip("Generate when a prompt arrives from the receiver (board, replay file or UI)")]
     public bool generateOnPrompt = true;
-    [Tooltip("After a prompt, a newly placed block type without an object is generated in the same style")]
+    [Tooltip("After a prompt, a newly placed block type without an object is generated in the same style. Only when the " +
+             "spawner's Only Registered Blocks is off (by default blocks that were not on the board at the prompt show nothing)")]
     public bool generateNewTypes = true;
     [Tooltip("Also generate the types in 'roles' that are not on the board yet")]
     public bool includeAllRoles = false;
@@ -106,6 +111,8 @@ public class GenerationClient : MonoBehaviour
     public float fbxYawDegrees = 180f;
     [Tooltip("Optional: gets the floor colour of the generated scene")]
     public Renderer floorRenderer;
+    [Tooltip("How mesh objects (.glb / .fbx) are adjusted for the scene's lights: metallic, brightness, neon glow")]
+    public GeneratedLookSettings look = new GeneratedLookSettings();
 
     [Header("Debug")]
     [Tooltip("Print the server's answers to the Console: its reply to a prompt and each progress message")]
@@ -141,6 +148,7 @@ public class GenerationClient : MonoBehaviour
     public List<ObjectInfo> Objects { get { return objects; } }
 
     readonly Dictionary<string, GameObject> templates = new Dictionary<string, GameObject>();
+    readonly Dictionary<GameObject, List<UnityEngine.Object>> lookAssets = new Dictionary<GameObject, List<UnityEngine.Object>>();
     readonly Dictionary<string, string> templatePrompt = new Dictionary<string, string>();
     readonly HashSet<string> waitingTypes = new HashSet<string>();
     readonly List<ObjectInfo> objects = new List<ObjectInfo>();
@@ -254,6 +262,7 @@ public class GenerationClient : MonoBehaviour
 
     void OnPlaced(BlockEvent e)
     {
+        if (spawner != null && spawner.RegisteredOnly) return;   // not a block of this scene: shows nothing
         if (!generateNewTypes || string.IsNullOrEmpty(CurrentPrompt) || e.id == "?" || string.IsNullOrEmpty(e.id)) return;
         string p;
         if (templatePrompt.TryGetValue(e.id, out p) && p == CurrentPrompt) return;   // already has this style
@@ -280,6 +289,7 @@ public class GenerationClient : MonoBehaviour
         followUps = 0;
         styleJobId = null;
         waitingTypes.Clear();
+        if (spawner != null) spawner.RegisterBoard();   // the blocks on the board now are this scene's blocks
         var ids = new List<string>();
         foreach (var e in BoardBlocks()) if (!ids.Contains(e.id)) ids.Add(e.id);
         if (includeAllRoles || ids.Count == 0)
@@ -298,8 +308,12 @@ public class GenerationClient : MonoBehaviour
     public void ClearGenerated()
     {
         CancelRunning();
-        if (spawner != null) spawner.ClearGeneratedPrefabs();
-        foreach (var g in templates.Values) if (g != null) Destroy(g);
+        if (spawner != null)
+        {
+            spawner.ClearGeneratedPrefabs();
+            spawner.ClearRegistration();
+        }
+        foreach (var g in templates.Values) DestroyTemplate(g);
         templates.Clear();
         templatePrompt.Clear();
         objects.Clear();
@@ -668,6 +682,12 @@ public class GenerationClient : MonoBehaviour
             Debug.LogWarning("[Generation] " + info.id + " failed: " + info.error);
             yield break;
         }
+        if (kind != "shape")   // TRELLIS meshes: metallic 0, brighter colour, neon glow (see GeneratedLook.cs)
+        {
+            string lookNote;
+            lookAssets[template] = GeneratedLook.Apply(template, look, out lookNote);
+            if (logServerMessages) Debug.Log("[Generation] " + info.id + " look: " + lookNote);
+        }
         // which message made it: visible in the Inspector of the template and of every copy on the cells
         var tag = template.GetComponent<GeneratedObjectInfo>();
         if (tag == null) tag = template.AddComponent<GeneratedObjectInfo>();
@@ -685,8 +705,20 @@ public class GenerationClient : MonoBehaviour
         templatePrompt[info.id] = prompt;
         info.status = "loaded";
         if (spawner != null) spawner.SetGeneratedPrefab(info.id, template);   // respawns that type's cells
-        if (old != null && old != template) Destroy(old);                     // after its copies are gone
+        if (old != null && old != template) DestroyTemplate(old);             // after its copies are gone
         if (ObjectReady != null) ObjectReady(info.id, template);
+    }
+
+    void DestroyTemplate(GameObject g)
+    {
+        if (g == null) return;
+        List<UnityEngine.Object> made;
+        if (lookAssets.TryGetValue(g, out made))
+        {
+            foreach (var o in made) if (o != null) Destroy(o);
+            lookAssets.Remove(g);
+        }
+        Destroy(g);
     }
 
 #if UNITY_EDITOR

@@ -63,7 +63,7 @@ Without an API key, `--claude-backend cli` uses the logged-in `claude` command i
 
 ### Realistic objects into the Unity project (`photoreal`)
 
-1. **GPU machine** (Linux; FLUX / TRELLIS packages installed with `python/blockstage/models/setup_trellis.sh`, which installs straight into the current Python, for example inside a Docker container; see `python/blockstage/README.md`): `export ANTHROPIC_API_KEY=...`, then in `python/genserver` run `python3 genserver.py --gpu 0` (inside `tmux` so it keeps running). `mode photoreal OK` should appear.
+1. **GPU machine** (Linux; FLUX / TRELLIS packages installed with `python/blockstage/models/setup_trellis.sh`, which installs straight into the current Python, for example inside a Docker container; see `python/blockstage/README.md`): `export ANTHROPIC_API_KEY=...`, then in `python/genserver` run `python3 genserver.py --gpu 0` (inside `tmux` so it keeps running). `mode photoreal OK` should appear. `--gpu N` picks the GPU by the number `nvidia-smi` shows (or its UUID); `python3 genserver.py --list-gpus` lists them with their memory use, and the startup line names the GPU in use (with a warning when other processes already use more than half of its memory).
 2. **Unity PC:** open a tunnel and leave it open: `ssh -N -L 8765:127.0.0.1:8765 user@gpu-machine`.
 3. **Unity PC:** in `python/genserver` run
    `python generate_to_unity.py "cozy warm book popup" --scenario ../../Assets/BlockBoardScenarios/scenario1_cozy_book_popup.txt`.
@@ -178,12 +178,15 @@ Shape program file (`kind: "shape"`): `{"label": "...", "prompt": "...", "parts"
 | Script | What it does |
 |---|---|
 | `GenerationClient.cs` | Talks to the server, keeps one hidden template per block type, calls `spawner.SetGeneratedPrefab`. Public API: `Generate(prompt)`, `GenerateTypes(ids)`, `ClearGenerated()`, `GetTemplate(id)`. Events: `Started`, `ObjectReady(id, template)`, `Finished(jobId)`, `Failed(message)`. State: `Status`, `Title`, `FloorColor`, `WallColor`, `Objects` |
+| `GeneratedLook.cs` | Applied to every mesh object (.glb / .fbx) when it arrives: metallic 0 when the material has no metallic texture (TRELLIS v1 writes none and glTF's default is 1, so objects rendered as dark metal), base colour raised for dark textures (up to x2), and a neon glow: bright, saturated pixels that stand out from their surroundings become an emission map (Bloom makes them glow), plus a small shadowless point light in that colour. Settings: GenerationClient > `Look` |
 | `GenShapeBuilder.cs` | Shape program JSON → one Mesh with one submesh per colour/material. `ShapeMaterials` clones the Inspector materials (matte, metal, glass, emit) or creates URP Lit ones |
 | `GlbObjectLoader.cs` | `.glb` → GameObject with glTFast, found by reflection (the project compiles without it); `WrapAndFit` |
 | `PopJson.cs` | Small JSON reader/writer (shape programs have optional fields that JsonUtility cannot read) |
 | `GenerationDebugPanel.cs` | On-screen prompt box, mode buttons and per-object status (Editor / desktop) |
 
 `BlockBoardSpawner.cs` gained `SetGeneratedPrefab(id, template)`, `ClearGeneratedPrefabs()` and `RespawnType(id)`. Generated objects win over the `prefabs` list.
+
+Scene blocks: when a prompt is sent, `GenerationClient` calls `spawner.RegisterBoard()`. The blocks on the board at that moment are the scene's blocks. After that, a block put down that was not there (a new type, or one more of a type than there was) shows nothing and is not generated; it is logged and listed in the debug status panel. Lifting a scene block keeps its object: it rises `Float Height` (0.25 m), bobs, and its colliders are off. Putting a block of that type down (any cell) moves the object there in a straight line (at most `Max Move Seconds`), lowers it onto the floor and turns its colliders back on (`ObjectSettled` event). The turn stays with the object. The next prompt registers the board again; `ClearGenerated()` calls `ClearRegistration()` (every block shows again). `Only Registered Blocks` off = later blocks show and are generated as before.
 
 GenerationClient Inspector notes:
 

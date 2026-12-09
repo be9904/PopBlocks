@@ -14,10 +14,10 @@
 //    +------------------------------+
 //              front wall
 //
-// Floor and walls take the colours of the generated scene (GenerationClient.SceneColorsChanged: in layout mode
-// measured in the FLUX photo of the space, otherwise from the plan), blending over Color Fade Seconds. In Play mode
-// the floor is plain (no tiles) and gets a pastel version of the scene's floor colour. Clear objects brings back
-// their own colours.
+// Floor, walls and ceiling take the colours of the generated scene (GenerationClient.SceneColorsChanged: in layout
+// mode measured in the FLUX photo of the space, otherwise from the plan), blending over Color Fade Seconds. In Play
+// mode the floor is plain (no tiles) and gets a pastel version of the scene's floor colour; the ceiling gets a lighter
+// version of the wall colour (Ceiling Pastel). Clear objects brings back their own colours.
 //
 // With a 1.5 m cell the board area is 6 m wide (C1..C4) and 9 m deep (R1..R6), so the default room is
 // about 7.6 m x 11.8 m with a 3 m ceiling: the size of a small pop-up store.
@@ -74,6 +74,10 @@ public class PopBlocksRoom : MonoBehaviour
     [Range(0f, 1f)] public float floorPastel = 0.85f;
     [Tooltip("How pastel the wall colour becomes (0 = as measured)")]
     [Range(0f, 1f)] public float wallPastel = 0.35f;
+    [Tooltip("Paint the ceiling with a lighter version of the wall colour")]
+    public bool ceilingFromWalls = true;
+    [Tooltip("How pastel (lighter, softer) the ceiling is compared with the wall colour (0 = same as measured)")]
+    [Range(0f, 1f)] public float ceilingPastel = 0.6f;
     [Tooltip("Seconds for the floor and wall colours to blend into new ones")]
     public float colorFadeSeconds = 1.5f;
     [Tooltip("Average brightness of the floor texture (the generated tile is about 0.78). A style colour is divided by it, " +
@@ -198,7 +202,8 @@ public class PopBlocksRoom : MonoBehaviour
         ApplyStyleColors();
     }
 
-    /// <summary>Sets the colours the floor and walls blend into: the scene colours (floor as a pastel), or their own
+    /// <summary>Sets the colours the floor, walls and ceiling blend into: the scene colours (floor as a pastel, ceiling
+    /// as a lighter wall colour), or their own
     /// colours when there are none (Play mode only; the material assets are not changed).</summary>
     public void ApplyStyleColors()
     {
@@ -213,7 +218,8 @@ public class PopBlocksRoom : MonoBehaviour
         foreach (Transform part in root)
         {
             bool isFloor = part.name == "Floor", isWall = part.name.StartsWith("Wall_");
-            if (!isFloor && !isWall) continue;
+            bool isCeiling = part.name == "Ceiling" && ceilingFromWalls;
+            if (!isFloor && !isWall && !isCeiling) continue;
             var r = part.GetComponent<Renderer>();
             if (r == null) continue;
             Material m = r.material;   // this renderer's own copy
@@ -230,11 +236,11 @@ public class PopBlocksRoom : MonoBehaviour
                 else ownColors[r] = BaseColor(m);
             }
             Color own = ownColors[r];
-            Color? style = usePromptColors ? (isFloor ? floorStyle : wallStyle) : null;
+            Color? style = usePromptColors ? (isFloor ? floorStyle : wallStyle) : null;   // the ceiling follows the walls
             Color c = own;
             if (style.HasValue)
             {
-                c = Pastel(style.Value, isFloor ? floorPastel : wallPastel);
+                c = Pastel(style.Value, isFloor ? floorPastel : isCeiling ? ceilingPastel : wallPastel);
                 if (m.mainTexture != null && floorTextureBrightness > 0.05f)
                 {
                     float k = 1f / floorTextureBrightness;
