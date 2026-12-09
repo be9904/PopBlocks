@@ -465,8 +465,19 @@ def layout_sig(req):
     return sorted((b["row"], b["col"], b["id"]) for b in req["blocks"])
 
 
-def obj_key(mode, concept, req, t):
+def mesh_engine(ctx):
+    """Which image->3D script makes the meshes, for the cache key: "" for run_trellis.py (TRELLIS v1, keeps the old
+    keys), else the script name and its TRELLIS2_* settings, so TRELLIS.2 never reuses TRELLIS v1 objects."""
+    script = os.path.basename(getattr(ctx, "trellis_script", "") or "")
+    if script in ("", "run_trellis.py"):
+        return ""
+    return [script, sorted((k, v) for k, v in os.environ.items() if k.startswith("TRELLIS2_"))]
+
+
+def obj_key(mode, concept, req, t, engine=""):
     extra = [layout_sig(req), req["rows"], req["cols"], req.get("layout_marker") or "flat"] if mode == "layout" else []
+    if engine and mode in ("photoreal", "layout"):
+        extra.append(engine)
     return key_of("obj", 1, mode, concept, t["id"], t.get("role") or "", t.get("prompt") or "",
                   req["cell_size"], req["max_height"], req.get("model") or "", req.get("seed", 0), *extra)
 
@@ -501,7 +512,7 @@ def _generate(ctx, job):
     use_cache = not req.get("no_cache")
     todo = []
     for t in types:
-        k = obj_key(mode, concept, req, t)
+        k = obj_key(mode, concept, req, t, mesh_engine(ctx))
         meta = ctx.cache_get(k) if use_cache else None
         if meta:
             finish(ctx, job, t["id"], cached=True,

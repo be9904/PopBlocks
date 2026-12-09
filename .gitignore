@@ -125,3 +125,6 @@ Claude outputs/
 
 # Runtime generated files
 /[Aa]ssets/Generated/
+# TRELLIS.2 checkout and build folder (python/blockstage/models/setup_trellis2.sh)
+python/blockstage/models/TRELLIS.2/
+python/blockstage/models/_build_trellis2/

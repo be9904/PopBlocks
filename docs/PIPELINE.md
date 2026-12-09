@@ -102,6 +102,19 @@ Without an API key, `--claude-backend cli` uses the logged-in `claude` command i
 - **Unity:** `GenerationClient` saves each `.glb` / `.fbx` in `Save Folder` (default `Assets/Generated/Runs`)`/<run>/`, imports it with the AssetDatabase and makes the object from that asset (Unity Editor, also in Play mode). A built player (Quest) loads `.glb` files directly with glTFast and cannot load `.fbx`. `GeneratedObjectInfo.assetPath` shows where each object was saved. `Fbx Yaw Degrees` turns FBX models like `Glb Yaw Degrees` turns glTF ones.
 - The saved `.fbx` files are tracked by Git LFS (`.gitattributes`). Add `Assets/Generated/Runs/` to `.gitignore` if test runs should not be committed.
 
+### 4c. TRELLIS.2 instead of TRELLIS v1 (optional)
+
+`python/blockstage/models/run_trellis2.py` runs Microsoft TRELLIS.2-4B (image to 3D). It is separate from `run_trellis.py`: its own checkout (`models/TRELLIS.2`), its own setup script, the same command line and the same JSON lines. genserver switches with one flag, and leaving the flag out goes back to TRELLIS v1.
+
+- **Not tested on the RTX 5090 yet.** Back up the working container first, on the host: `docker commit <container> popblocks:before-trellis2` (or try it in a second container made from the same image).
+- **Setup** (inside the container, with the Python that FLUX / TRELLIS v1 use): `bash python/blockstage/models/setup_trellis2.sh`. It clones TRELLIS.2 at a fixed commit and compiles CuMesh, FlexGEMM, o-voxel and nvdiffrast for this GPU. It needs `nvcc` 12.8 or newer for RTX 50xx, with the same major version as torch's CUDA, and it keeps torch, torchvision, transformers, diffusers, numpy and pillow at their installed versions. TRELLIS.2's own `setup.sh` is not used: it can install torch 2.6 + CUDA 12.4 (no RTX 50xx support) and changes transformers and pillow.
+- **Hugging Face access:** TRELLIS.2 encodes the picture with DINOv3 (`facebook/dinov3-vitl16-pretrain-lvd1689m`), which is gated: accept its licence on huggingface.co with your account, then `export HF_TOKEN=...` before starting genserver. Background removal uses RMBG-2.0 (`briaai/RMBG-2.0`) as TRELLIS.2 asks; if it cannot be loaded, the script uses rembg u2net (the one TRELLIS v1 uses) and says so in the job log.
+- **Start:** `python3 genserver.py --gpu 0 --host 0.0.0.0 --no-fbx --trellis-script ../blockstage/models/run_trellis2.py`. The `photoreal` / `layout` mode lines at startup end with `run_trellis2.py`.
+- **Settings:** environment variables set before starting genserver (each run inherits them). `TRELLIS2_PIPELINE`: `512` (fastest), `1024`, `1024_cascade` (default, the model's own), `1536_cascade` (slowest). `TRELLIS2_DECIMATE` (default 200000) and `TRELLIS2_TEXTURE` (default 2048) for the exported mesh. `TRELLIS2_ATTN`: `auto` uses flash-attn when it is installed and runs on this GPU, else PyTorch SDPA (no flash-attn build needed). `TRELLIS2_LOW_VRAM=1` keeps models on the CPU between steps; after an out-of-memory error the script retries that object once in this mode by itself. The full list is at the top of `run_trellis2.py`.
+- **Cache:** TRELLIS.2 objects get their own cache keys (script name + `TRELLIS2_*` settings), so switching never returns a stored TRELLIS v1 object. Switching back to v1 uses the old v1 cache again.
+- **Speed:** official numbers on an H100 for the 3D part: about 3 s at 512³, 17 s at 1024³, 60 s at 1536³; mesh clean-up and texture baking come on top. Not measured on the RTX 5090. The server prints the same `timing: TRELLIS` notes as for v1.
+- **Output:** `.glb` with PBR textures (base colour, metallic / roughness) as PNG (TRELLIS.2's example writes WebP, which glTFast may not read), Y up like TRELLIS v1. Which way objects face is not verified. TRELLIS.2 has no text-to-3D; genserver only sends pictures.
+
 ## 5. HTTP protocol (version 1)
 
 `POST /jobs` (what `GenerationClient` sends):
@@ -213,6 +226,8 @@ python to_unity.py concept ../blockstage/concepts/tea_house.json --dest ../../As
 | No `out/runs/` folder on the server | The server runs old code: pull, then stop and restart `genserver.py`. The startup lines print the full path of the runs folder |
 | GLB works in the Editor, empty in a Quest build | IL2CPP stripping. Add `Assets/link.xml`: `<linker><assembly fullname="glTFast" preserve="all"/></linker>` |
 | Same objects every time | Cache: same prompt + type + size gives the stored result. Send `no_cache: true` or delete `python/genserver/out/` |
+| TRELLIS.2: `pipeline load failed: ... gated repo ... dinov3` | Accept the DINOv3 licence on huggingface.co (section 4c) and start genserver with `HF_TOKEN` set |
+| `setup_trellis2.sh`: `error: no nvcc` or `needs nvcc 12.8 or newer` | Install the CUDA toolkit with the same version as torch's CUDA (12.8 for the current setup) in the container, or use a CUDA `-devel` image |
 | Logs | Server console. FLUX/TRELLIS output goes to `python/genserver/out/logs/<job>.log` |
 
 ### Where the time goes (GPU modes)
@@ -227,7 +242,9 @@ Measured in the blockstage benchmark (RTX 5090, models already on disk): FLUX.2 
   - The Unity scripts against stub Unity classes (C# 7.2): the mesh builder matches the Python mesher on 22 objects, triangle winding was checked by signed volume, and fitting math was checked. `GenerationClient` ran a full prompt → job → objects → spawner → new-type follow-up flow against the real server.
   - Exported `.glb` files load in trimesh.
   - Run folders and FBX delivery with fake FLUX/TRELLIS and real Blender (bpy 4.2.0 and 4.5.17): `.fbx` with embedded texture linked to the material (read back in Blender), cached objects not converted twice, fallback to `.glb` without Blender and when a conversion fails. assimp 5.3.1: texture link lost (see 4b).
+  - `run_trellis2.py` with a fake TRELLIS.2 package: job flow, JSON lines, text jobs refused, out-of-memory retry, RMBG-2.0 to u2net fallback, error hints. Its SDPA stand-in for flash-attn against TRELLIS.2's real sparse attention code on CPU (equal and unequal sequence lengths, self, cross and windowed attention). The checks in `setup_trellis2.sh` with fake nvcc versions.
 - **Not tested yet:**
+  - TRELLIS.2 on a GPU, the extension builds in `setup_trellis2.sh`, and the quality and speed of TRELLIS.2 objects compared with TRELLIS v1.
   - The real Claude API (no key here) and real FLUX/TRELLIS (no GPU here).
   - The scripts inside the Unity Editor, glTFast loading (written against glTFast 6.x docs, through reflection), and URP material setup from code.
   - Unity's OBJ/MTL import, and which way TRELLIS meshes face.

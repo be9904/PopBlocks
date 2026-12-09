@@ -280,7 +280,7 @@ class Server:
             gpu_ok, gpu_why = False, (f"{self.trellis_python} has no {', '.join(self.trellis_missing)} "
                                       f"(run blockstage/models/setup_trellis.sh with this Python)")
         else:
-            gpu_ok, gpu_why = True, f"GPU {self.gpu}, {self.trellis_python}"
+            gpu_ok, gpu_why = True, f"GPU {self.gpu}, {self.trellis_python}, {os.path.basename(self.trellis_script)}"
         return {"photoreal": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
                 "layout": {"ok": gpu_ok, "info": "scene photo from the board layout; " + gpu_why +
                            ("" if ok else "; labels from the block roles (no Claude)")},
@@ -511,7 +511,9 @@ def main():
     ap.add_argument("--trellis-python", default=None,
                     help="Python with FLUX / TRELLIS installed (default: blockstage/models/.venv/bin/python "
                          "if it exists, else the Python running genserver)")
-    ap.add_argument("--trellis-script", default=None, help="default: blockstage/models/run_trellis.py")
+    ap.add_argument("--trellis-script", default=None,
+                    help="image->3D script, default blockstage/models/run_trellis.py (TRELLIS v1); "
+                         "blockstage/models/run_trellis2.py for TRELLIS.2 (see setup_trellis2.sh)")
     ap.add_argument("--flux-script", default=None, help="default: genserver/flux_image.py")
     ap.add_argument("--mock-delay", type=float, default=1.0, help="seconds per mock object (to see progress)")
     ap.add_argument("--no-check-images", action="store_true", help="photoreal: skip Claude's check of the object photos")
