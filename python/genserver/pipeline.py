@@ -359,13 +359,14 @@ def make_list(ctx, job, concept, n, style, use_cache):
     if not claude_ok:
         job.note("Claude not set up (" + why + "): object list from the template, no photo-based art direction")
         return head, template_items(concept, n, exclude)
-    lk = key_of("list", 1, concept, req.get("model") or "", n, sorted(exclude))
+    model = req.get("list_model") or req.get("model")   # genserver --list-model (default sonnet)
+    lk = key_of("list", 1, concept, model or "", n, sorted(exclude))
     path = os.path.join(ctx.plans_dir, "list_" + lk + ".json")
     got = ctx.load_json(path) if use_cache else None
     if not got:
         job.set_message(f"listing {n} object(s) for the concept with Claude")
         try:
-            got = ctx.client.ask_json(list_prompt(concept, n, req, style), max_tokens=8000, model=req.get("model"))
+            got = ctx.client.ask_json(list_prompt(concept, n, req, style), max_tokens=8000, model=model)
         except Exception as e:   # the scene still gets made, from the template list
             job.note(f"object list from Claude failed ({type(e).__name__}: {e}); using the template list")
             return head, template_items(concept, n, exclude)
@@ -784,7 +785,8 @@ def mesh_engine(ctx):
     script = os.path.basename(getattr(ctx, "trellis_script", "") or "")
     if script in ("", "run_trellis.py"):
         return ""
-    return [script, sorted((k, v) for k, v in os.environ.items() if k.startswith("TRELLIS2_"))]
+    return [script, sorted((k, v) for k, v in os.environ.items()
+                           if k.startswith("TRELLIS2_") and k not in ("TRELLIS2_WEIGHTS", "TRELLIS2_REPO"))]
 
 
 def obj_key(mode, concept, req, t, engine="", item=None):

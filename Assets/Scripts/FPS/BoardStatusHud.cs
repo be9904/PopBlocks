@@ -39,6 +39,9 @@ public class BoardStatusHud : MonoBehaviour
     [Tooltip("Add PromptBar (Enter key) when the scene has none")]
     public bool autoAddPromptBar = true;
 
+    [Tooltip("Add VirtualBoardPanel (T key: place blocks without the physical board) when the scene has none")]
+    public bool autoAddVirtualBoard = true;
+
     readonly List<string> lines = new List<string>();
     BlockBoardSpawner spawner;
     readonly StringBuilder sb = new StringBuilder();
@@ -56,6 +59,8 @@ public class BoardStatusHud : MonoBehaviour
             gameObject.AddComponent<BoardDebugWindow>();
         if (autoAddPromptBar && FindFirstObjectByType<PromptBar>() == null)
             gameObject.AddComponent<PromptBar>();
+        if (autoAddVirtualBoard && FindFirstObjectByType<VirtualBoardPanel>() == null)
+            gameObject.AddComponent<VirtualBoardPanel>();
         startTime = Time.unscaledTime;
         if (receiver == null) return;
         receiver.BlockPlaced += OnPlaced;
@@ -170,7 +175,7 @@ public class BoardStatusHud : MonoBehaviour
         }
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off   T: virtual board");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;

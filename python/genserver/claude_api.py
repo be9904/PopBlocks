@@ -20,6 +20,10 @@ import urllib.request
 
 DEFAULT_MODEL = "claude-sonnet-5-5"     # fast + good at shape programs; "claude-opus-5-5" for quality
 API_VERSION = "2023-06-01"
+# Short names: the API needs the full model id; the claude CLI understands the short names itself
+# (each resolves to the latest model of that family).
+MODEL_ALIASES = {"sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "haiku": "claude-haiku-5-5",
+                 "fable": "claude-fable-5-2"}
 RETRY_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
 
 
@@ -56,11 +60,18 @@ class ClaudeClient:
         self.usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
 
     # ------------------------------------------------------------------ status
+    def resolve_model(self, model):
+        """'sonnet' -> 'claude-sonnet-5-5' for the API; the CLI gets the short name as it is."""
+        if not model:
+            return model
+        model = model.strip()
+        return MODEL_ALIASES.get(model.lower(), model) if self.backend == "api" else model
+
     def available(self):
         if self.backend == "api":
             if not self.api_key:
                 return False, "no API key: set ANTHROPIC_API_KEY (or start with --claude-backend cli)"
-            return True, f"Claude API, model {self.model}"
+            return True, f"Claude API, model {self.resolve_model(self.model)}"
         if not self.cli_path:
             return False, "`claude` CLI not found on PATH"
         return True, f"claude CLI at {self.cli_path}"
@@ -81,12 +92,14 @@ class ClaudeClient:
             raise ClaudeError(why)
         t0 = time.time()
         if self.backend == "api":
-            text = self._api(prompt, max_tokens or self.max_tokens, model or self.model, images)
+            used = self.resolve_model(model or self.model)
+            text = self._api(prompt, max_tokens or self.max_tokens, used, images)
         else:
             if images:
                 self.log("  (claude CLI backend: images are not sent, text only)")
-            text = self._cli(prompt, model or (self.model if self.model != DEFAULT_MODEL else None))
-        self.log(f"  (Claude call took {time.time() - t0:.0f} s)")
+            used = self.resolve_model(model or (self.model if self.model != DEFAULT_MODEL else None))
+            text = self._cli(prompt, used)
+        self.log(f"  (Claude call, {used or 'the claude CLI default model'}, took {time.time() - t0:.0f} s)")
         return text
 
     @staticmethod

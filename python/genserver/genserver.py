@@ -332,6 +332,7 @@ class Server:
         if req["mode"] == "layout":   # how blocks are drawn for FLUX: flat squares (default) or cubes
             req["layout_marker"] = str(body.get("layout_marker") or self.a.layout_marker)
         req["plan_mode"] = self.a.plan   # list (object list from the prompt first) or roles (from the blocks' roles)
+        req["list_model"] = self.a.list_model or None   # Claude model for the object list
         types = derive_types(req)
         if not types:
             raise ValueError("nothing to generate: no block types in 'types' or 'blocks'")
@@ -543,7 +544,12 @@ def main():
     ap.add_argument("--mock", action="store_true", help="answer every request with the mock generator")
     ap.add_argument("--claude-backend", default="api", choices=("api", "cli"),
                     help="api = Claude API with ANTHROPIC_API_KEY (default); cli = logged-in `claude` command")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Claude model (default {DEFAULT_MODEL})")
+    ap.add_argument("--model", default=DEFAULT_MODEL,
+                    help=f"Claude model for planning and the other calls (default {DEFAULT_MODEL}; with --claude-backend "
+                         "cli the CLI's own default unless set). Short names work: sonnet, opus, haiku")
+    ap.add_argument("--list-model", default="sonnet",
+                    help="Claude model for the object list (step 1, a light call): default sonnet; '' = the same as "
+                         "--model (or the model a request names)")
     ap.add_argument("--effort", default="medium", help="low / medium / high ('' = model default)")
     ap.add_argument("--max-tokens", type=int, default=16000)
     ap.add_argument("--api-key-file", default=None, help="file with the API key (instead of ANTHROPIC_API_KEY)")
@@ -602,6 +608,7 @@ def main():
     if a.mock:
         log("  --mock: every request is answered by the mock generator")
     log("  objects: " + ("object list from the prompt first, one item per block type, placed by where the blocks stand"
+                         f" (list model: {srv.client.resolve_model(a.list_model) or 'same as --model'})"
                          if a.plan == "list" else "one per block type from its role hint (--plan roles)"))
     log(f"  pictures and 3D files, one folder per prompt + layout: {srv.runs_dir}")
     if srv.fbx:

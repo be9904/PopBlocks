@@ -25,6 +25,14 @@ Settings: a flag, or else an environment variable (genserver passes its environm
                                       retried once in low-VRAM mode by itself.
   --model         TRELLIS2_MODEL      Hugging Face repo or local folder (default microsoft/TRELLIS.2-4B)
   TRELLIS2_REPO: the TRELLIS.2 checkout (default: TRELLIS.2 next to this file)
+  --weights       TRELLIS2_WEIGHTS    a folder with the weights downloaded as plain folders (hf download ... --local-dir),
+                                      used instead of the Hugging Face cache where they are there:
+                                        <weights>/TRELLIS.2-4B/                   microsoft/TRELLIS.2-4B
+                                        <weights>/TRELLIS-image-large/ckpts/...   microsoft/TRELLIS-image-large (decoder)
+                                        <weights>/dinov3-vitl16-pretrain-lvd1689m/  facebook/dinov3-vitl16-pretrain-lvd1689m
+                                        <weights>/RMBG-2.0/                       briaai/RMBG-2.0
+                                      (the folder name is the repo name without its owner). Missing ones come from the
+                                      Hugging Face cache as usual; the log says which is which.
 
 One JSON line per job is printed on stdout (everything else goes to stderr), with the fields of run_trellis.py:
   {"index", "mode", "input", "out", "seed", "ok", "load_s", "gen_s", "export_s", "peak_vram_gb",
@@ -69,6 +77,8 @@ def parse_args():
     p.add_argument("--rembg", default=env("TRELLIS2_REMBG", "auto"))
     p.add_argument("--low-vram", type=int, choices=(0, 1), default=int(env("TRELLIS2_LOW_VRAM", "0")))
     p.add_argument("--model", default=env("TRELLIS2_MODEL", "microsoft/TRELLIS.2-4B"))
+    p.add_argument("--weights", default=env("TRELLIS2_WEIGHTS", ""),
+                   help="folder with the weights as plain folders (see the top of this file)")
     p.add_argument("--verbose", action="store_true", help="show TRELLIS.2 progress output on stderr")
     a = p.parse_args()
     for name, value, allowed in (("--pipeline", a.pipeline, PIPELINES), ("--attn", a.attn, ATTNS),
@@ -205,6 +215,37 @@ def choose_attention(choice):
     return choice
 
 
+# ------------------------------------------------------------------------------------------ local weight folders
+
+def local_weights(root, name, log=True):
+    """'owner/repo[/sub/path]' -> <root>/repo[/sub/path] when that folder (or checkpoint <path>.json) exists."""
+    if not root or not isinstance(name, str) or os.path.isabs(name) or os.path.exists(name) or name.count("/") < 1:
+        return name
+    parts = name.split("/")
+    cand = os.path.join(root, *parts[1:])
+    found = os.path.isdir(cand) or os.path.exists(cand + ".json")
+    if log:
+        print(f"weights: {name} -> " + (cand if found else f"not in {root}, from the Hugging Face cache"), file=sys.stderr)
+    return cand if found else name
+
+
+def use_local_weights(root):
+    """Makes TRELLIS.2 load the models its pipeline.json names from root (see local_weights)."""
+    models_mod = importlib.import_module("trellis2.models")
+    original_load = models_mod.from_pretrained
+
+    def load(path, **kw):   # checkpoints named by repo, e.g. the TRELLIS-image-large decoder
+        return original_load(local_weights(root, path, log=not os.path.isabs(path)), **kw)
+
+    models_mod.from_pretrained = load
+    features = importlib.import_module("trellis2.modules.image_feature_extractor")
+    dino = getattr(features, "DinoV3FeatureExtractor", None)
+    if dino is not None:   # the image encoder (DINOv3)
+        def init(self, model_name, *a, **kw):
+            dino.__init__(self, local_weights(root, model_name), *a, **kw)
+        setattr(features, "DinoV3FeatureExtractor", type("DinoV3FeatureExtractor", (dino,), {"__init__": init}))
+
+
 # ------------------------------------------------------------------------------------------ background removal
 
 class U2NetRembg:
@@ -228,12 +269,15 @@ class U2NetRembg:
         return remove(image.convert("RGB"), session=self.session).convert("RGBA")
 
 
-def choose_rembg(choice, used):
-    """Replace the BiRefNet class that TRELLIS.2's pipeline.json names, so RMBG-2.0 can fall back to u2net."""
+def choose_rembg(choice, used, root=None):
+    """Replace the BiRefNet class that TRELLIS.2's pipeline.json names, so RMBG-2.0 can fall back to u2net
+    (and load from the local weight folder when there is one)."""
     rembg_mod = importlib.import_module("trellis2.pipelines.rembg")
     original = rembg_mod.BiRefNet
 
     def make(**kw):
+        if root and kw.get("model_name") and choice != "u2net":
+            kw = dict(kw, model_name=local_weights(root, kw["model_name"]))
         if choice == "u2net":
             used["rembg"] = "u2net"
             return U2NetRembg()
@@ -308,7 +352,15 @@ def main():
         from PIL import Image
         from trellis2.pipelines import Trellis2ImageTo3DPipeline
         import o_voxel
-        choose_rembg(args.rembg, used)
+        root = os.path.abspath(os.path.expanduser(args.weights)) if args.weights else None
+        if root:
+            if not os.path.isdir(root):
+                print(f"weights: {root} does not exist; using the Hugging Face cache", file=sys.stderr)
+                root = None
+            else:
+                args.model = local_weights(root, args.model)
+                use_local_weights(root)
+        choose_rembg(args.rembg, used, root)
         print(f"TRELLIS.2: {args.model}, pipeline {args.pipeline}, attention {attn}, low_vram {args.low_vram}, "
               f"decimate {args.decimate}, texture {args.texture_size}", file=sys.stderr)
         torch.cuda.synchronize()
