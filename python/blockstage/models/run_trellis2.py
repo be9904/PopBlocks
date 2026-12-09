@@ -20,9 +20,11 @@ Settings: a flag, or else an environment variable (genserver passes its environm
                                       flash_attn | xformers | sdpa
   --rembg         TRELLIS2_REMBG      background removal for pictures without alpha: auto (default: RMBG-2.0 as the
                                       model asks, rembg u2net if RMBG-2.0 cannot load) | rmbg2 | u2net
-  --low-vram      TRELLIS2_LOW_VRAM   0 (default: all models stay on the GPU, faster) | 1 (TRELLIS.2's low-VRAM mode:
-                                      each model moves to the GPU only while it runs). On "out of memory" a job is
-                                      retried once in low-VRAM mode by itself.
+  --low-vram      TRELLIS2_LOW_VRAM   auto (default: 1 on GPUs with less than 40 GB) | 0 (all models stay on the GPU)
+                                      | 1 (TRELLIS.2's low-VRAM mode: each model is on the GPU only while it runs; costs
+                                      a few seconds of copying). On a 32 GB RTX 5090, 1024_cascade with all models on the
+                                      GPU ran out of memory after sampling (measured), hence auto. On "out of memory" a
+                                      job is still retried once in low-VRAM mode by itself.
   --model         TRELLIS2_MODEL      Hugging Face repo or local folder (default microsoft/TRELLIS.2-4B)
   TRELLIS2_REPO: the TRELLIS.2 checkout (default: TRELLIS.2 next to this file)
   --weights       TRELLIS2_WEIGHTS    a folder with the weights downloaded as plain folders (hf download ... --local-dir),
@@ -75,7 +77,7 @@ def parse_args():
     p.add_argument("--texture-size", type=int, default=int(env("TRELLIS2_TEXTURE", "2048")))
     p.add_argument("--attn", default=env("TRELLIS2_ATTN", "auto"))
     p.add_argument("--rembg", default=env("TRELLIS2_REMBG", "auto"))
-    p.add_argument("--low-vram", type=int, choices=(0, 1), default=int(env("TRELLIS2_LOW_VRAM", "0")))
+    p.add_argument("--low-vram", choices=("auto", "0", "1"), default=env("TRELLIS2_LOW_VRAM", "auto"))
     p.add_argument("--model", default=env("TRELLIS2_MODEL", "microsoft/TRELLIS.2-4B"))
     p.add_argument("--weights", default=env("TRELLIS2_WEIGHTS", ""),
                    help="folder with the weights as plain folders (see the top of this file)")
@@ -248,7 +250,10 @@ def fix_dinov3(root=None):
     load the same either way. This uses whichever is there, with the same steps as TRELLIS.2's extract_features.
     """
     import torch.nn.functional as F
-    features = importlib.import_module("trellis2.modules.image_feature_extractor")
+    try:
+        features = importlib.import_module("trellis2.modules.image_feature_extractor")
+    except ImportError:
+        return
     dino = getattr(features, "DinoV3FeatureExtractor", None)
     if dino is None:
         return
@@ -386,12 +391,15 @@ def main():
                 use_local_weights(root)
         fix_dinov3(root)
         choose_rembg(args.rembg, used, root)
-        print(f"TRELLIS.2: {args.model}, pipeline {args.pipeline}, attention {attn}, low_vram {args.low_vram}, "
+        gpu_gb = torch.cuda.get_device_properties(0).total_memory / 2 ** 30
+        low_vram = args.low_vram == "1" or (args.low_vram == "auto" and gpu_gb < 40)
+        print(f"TRELLIS.2: {args.model}, pipeline {args.pipeline}, attention {attn}, "
+              f"low_vram {int(low_vram)} ({args.low_vram}, GPU {gpu_gb:.1f} GB), "
               f"decimate {args.decimate}, texture {args.texture_size}", file=sys.stderr)
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         pipe = Trellis2ImageTo3DPipeline.from_pretrained(args.model)
-        pipe.low_vram = bool(args.low_vram)
+        pipe.low_vram = low_vram
         pipe.cuda()
         torch.cuda.synchronize()
         load_s = time.perf_counter() - t0
@@ -461,8 +469,11 @@ def main():
                 traceback.print_exc(file=sys.stderr)
                 rec["error"] = f"{type(e).__name__}: {e}" + hint(str(e))
             if oom:   # outside the except block, so the failed attempt's tensors are freed first
-                print("out of GPU memory: switching to TRELLIS.2's low-VRAM mode and trying again", file=sys.stderr)
+                rec["oom_peak_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 3)
+                print(f"out of GPU memory (peak {rec['oom_peak_gb']} GB allocated): switching to TRELLIS.2's "
+                      f"low-VRAM mode and trying again", file=sys.stderr)
                 to_low_vram()
+                torch.cuda.reset_peak_memory_stats()   # peak_vram_gb is then the retry's own
                 try:
                     rec.update(run_job(job, seed))
                     rec["ok"] = True
@@ -470,7 +481,7 @@ def main():
                     traceback.print_exc(file=sys.stderr)
                     rec["error"] = f"{type(e).__name__}: {e}"
         rec["rembg"] = used["rembg"]
-        rec["low_vram"] = bool(pipe.low_vram) if pipe is not None else bool(args.low_vram)
+        rec["low_vram"] = bool(pipe.low_vram) if pipe is not None else args.low_vram == "1"
         rec["peak_vram_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 3)
         failed += not rec["ok"]
         emit(rec)
