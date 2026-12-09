@@ -238,12 +238,36 @@ def use_local_weights(root):
         return original_load(local_weights(root, path, log=not os.path.isabs(path)), **kw)
 
     models_mod.from_pretrained = load
+
+
+def fix_dinov3(root=None):
+    """TRELLIS.2's DINOv3 image encoder, made to work with this transformers version (and the local weight folder).
+
+    TRELLIS.2 runs the encoder layers itself through model.layer, which is where transformers 4.x keeps them.
+    transformers 5 keeps them in model.model.layer ("'DINOv3ViTModel' object has no attribute 'layer'"); the weights
+    load the same either way. This uses whichever is there, with the same steps as TRELLIS.2's extract_features.
+    """
+    import torch.nn.functional as F
     features = importlib.import_module("trellis2.modules.image_feature_extractor")
     dino = getattr(features, "DinoV3FeatureExtractor", None)
-    if dino is not None:   # the image encoder (DINOv3)
-        def init(self, model_name, *a, **kw):
-            dino.__init__(self, local_weights(root, model_name), *a, **kw)
-        setattr(features, "DinoV3FeatureExtractor", type("DinoV3FeatureExtractor", (dino,), {"__init__": init}))
+    if dino is None:
+        return
+
+    class DinoV3FeatureExtractor(dino):
+        def __init__(self, model_name, *a, **kw):
+            dino.__init__(self, local_weights(root, model_name) if root else model_name, *a, **kw)
+
+        def extract_features(self, image):
+            m = self.model
+            layers = m.layer if hasattr(m, "layer") else m.model.layer
+            image = image.to(m.embeddings.patch_embeddings.weight.dtype)
+            hidden_states = m.embeddings(image, bool_masked_pos=None)
+            position_embeddings = m.rope_embeddings(image)
+            for layer_module in layers:
+                hidden_states = layer_module(hidden_states, position_embeddings=position_embeddings)
+            return F.layer_norm(hidden_states, hidden_states.shape[-1:])
+
+    features.DinoV3FeatureExtractor = DinoV3FeatureExtractor
 
 
 # ------------------------------------------------------------------------------------------ background removal
@@ -360,6 +384,7 @@ def main():
             else:
                 args.model = local_weights(root, args.model)
                 use_local_weights(root)
+        fix_dinov3(root)
         choose_rembg(args.rembg, used, root)
         print(f"TRELLIS.2: {args.model}, pipeline {args.pipeline}, attention {attn}, low_vram {args.low_vram}, "
               f"decimate {args.decimate}, texture {args.texture_size}", file=sys.stderr)
