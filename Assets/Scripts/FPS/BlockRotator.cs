@@ -1,0 +1,289 @@
+// BlockRotator.cs
+// Turn the object you stand next to with a DualSense (desktop FPS scene).
+// When the player comes close to an object on the board (within Show Distance of its cell centre, and roughly in
+// front of the camera), a small panel appears next to the object:
+//
+//   [Square]  Turn left   (counterclockwise, seen from above)
+//   [Circle]  Turn right  (clockwise)
+//
+// Each press turns by Step Degrees with a short animation; holding the button keeps turning.
+// The angle is stored by BlockBoardSpawner for the block on that cell (SetYaw / Turn), so it stays when the
+// object is generated again for a new prompt, and when the same block is lifted and put back on the same cell.
+// Square = buttonWest and Circle = buttonEast in the Input System (X and B on an Xbox pad).
+// FirstPersonController adds this component by itself (autoAddBlockRotator).
+
+using System.Collections.Generic;
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+public class BlockRotator : MonoBehaviour
+{
+    [Tooltip("Empty = the first BlockBoardSpawner in the scene")]
+    public BlockBoardSpawner spawner;
+    [Tooltip("Empty = the first BlockBoardReceiver in the scene")]
+    public BlockBoardReceiver receiver;
+    [Tooltip("The player's camera. Empty = Camera.main")]
+    public Camera viewer;
+
+    [Header("When the panel shows")]
+    [Tooltip("Horizontal distance from the camera to the cell centre (m)")]
+    public float showDistance = 2.2f;
+    [Tooltip("How far to the side of where you look the object may be (degrees)")]
+    public float viewAngle = 55f;
+    [Tooltip("Only AI-generated objects (not the placeholder cubes)")]
+    public bool onlyGeneratedObjects = false;
+
+    [Header("Turning")]
+    [Tooltip("Degrees per button press")]
+    public float stepDegrees = 45f;
+    [Tooltip("Animation speed (degrees per second)")]
+    public float turnSpeed = 360f;
+    [Tooltip("Hold a button this long to start turning again and again (s)")]
+    public float repeatDelay = 0.45f;
+    [Tooltip("Then one step every ... seconds")]
+    public float repeatInterval = 0.22f;
+
+    int selRow = -1, selCol = -1;
+    GameObject selObject;
+    float panelAlpha;
+    float holdTime, nextRepeat;
+    readonly Dictionary<int, KeyValuePair<GameObject, float>> turning = new Dictionary<int, KeyValuePair<GameObject, float>>();
+
+    Texture2D squareIcon, circleIcon, panelBg;
+    GUIStyle titleStyle, rowStyle;
+
+    static readonly Color SquareColor = new Color(0.93f, 0.55f, 0.78f);   // DualSense button colours
+    static readonly Color CircleColor = new Color(1.00f, 0.40f, 0.40f);
+
+    /// <summary>Cell of the object the panel is for, or (-1, -1).</summary>
+    public Vector2Int Selected { get { return new Vector2Int(selCol, selRow); } }
+
+    void Start()
+    {
+        if (spawner == null) spawner = FindFirstObjectByType<BlockBoardSpawner>();
+        if (receiver == null) receiver = FindFirstObjectByType<BlockBoardReceiver>();
+        if (spawner == null || receiver == null)
+            Debug.LogWarning("[BlockRotator] No BlockBoardSpawner / BlockBoardReceiver in the scene: turning objects is off.");
+    }
+
+    void OnDestroy()
+    {
+        if (squareIcon != null) Destroy(squareIcon);
+        if (circleIcon != null) Destroy(circleIcon);
+        if (panelBg != null) Destroy(panelBg);
+    }
+
+    Camera View { get { return viewer != null ? viewer : Camera.main; } }
+
+    void Update()
+    {
+        if (spawner == null || receiver == null) return;
+        Select();
+        panelAlpha = Mathf.MoveTowards(panelAlpha, selObject != null ? 1f : 0f, Time.unscaledDeltaTime * 6f);
+        if (selObject != null && !PromptBar.IsTyping) ReadButtons();
+        Animate();
+    }
+
+    // ------------------------------------------------------------ which object
+
+    void Select()
+    {
+        Camera cam = View;
+        if (cam == null) { Deselect(); return; }
+        Vector3 eye = cam.transform.position;
+        Vector3 fwd = cam.transform.forward;
+        fwd.y = 0f;
+        if (fwd.sqrMagnitude < 1e-4f) fwd = cam.transform.up;
+        fwd.y = 0f;
+        fwd.Normalize();
+
+        int bestRow = -1, bestCol = -1;
+        GameObject best = null;
+        float bestScore = float.MaxValue;
+        foreach (var e in receiver.GetAllBlocks())
+        {
+            GameObject go = spawner.GetSpawned(e.row, e.col);
+            if (go == null || (onlyGeneratedObjects && go.GetComponent<GeneratedObjectInfo>() == null)) continue;
+            Vector3 to = spawner.CellToWorld(e.row, e.col) - eye;
+            to.y = 0f;
+            float dist = to.magnitude;
+            bool current = e.row == selRow && e.col == selCol;
+            float maxDist = showDistance + (current ? 0.3f : 0f);    // a little stickier once shown
+            float maxAngle = viewAngle + (current ? 10f : 0f);
+            if (dist > maxDist) continue;
+            float angle = dist < 0.05f ? 0f : Vector3.Angle(fwd, to);
+            if (angle > maxAngle) continue;
+            float score = dist + angle * 0.01f;
+            if (score < bestScore) { bestScore = score; best = go; bestRow = e.row; bestCol = e.col; }
+        }
+        if (best == null) { Deselect(); return; }
+        selRow = bestRow;
+        selCol = bestCol;
+        selObject = best;
+    }
+
+    void Deselect()
+    {
+        selRow = selCol = -1;
+        selObject = null;
+        holdTime = 0f;
+    }
+
+    // ------------------------------------------------------------ buttons
+
+    void ReadButtons()
+    {
+#if ENABLE_INPUT_SYSTEM
+        Gamepad g = Gamepad.current;
+        if (g == null) return;
+        int dir = 0;
+        if (g.buttonWest.wasPressedThisFrame) dir = -1;        // Square: counterclockwise
+        else if (g.buttonEast.wasPressedThisFrame) dir = 1;    // Circle: clockwise
+        if (dir != 0)
+        {
+            TurnSelected(dir);
+            holdTime = 0f;
+            nextRepeat = repeatDelay;
+            return;
+        }
+        int held = g.buttonWest.isPressed ? -1 : g.buttonEast.isPressed ? 1 : 0;
+        if (held == 0) { holdTime = 0f; return; }
+        holdTime += Time.unscaledDeltaTime;
+        if (holdTime >= nextRepeat)
+        {
+            TurnSelected(held);
+            nextRepeat += Mathf.Max(0.05f, repeatInterval);
+        }
+#endif
+    }
+
+    /// <summary>Turns the selected object one step: -1 = counterclockwise (Square), 1 = clockwise (Circle).</summary>
+    public void TurnSelected(int direction)
+    {
+        if (selRow < 0 || selObject == null) return;
+        float target = spawner.Turn(selRow, selCol, direction * stepDegrees, false);
+        turning[selRow * 100 + selCol] = new KeyValuePair<GameObject, float>(selObject, target);
+    }
+
+    void Animate()
+    {
+        if (turning.Count == 0) return;
+        var done = new List<int>();
+        foreach (var kv in turning)
+        {
+            GameObject go = kv.Value.Key;
+            if (go == null) { done.Add(kv.Key); continue; }       // spawned again: the spawner already set the angle
+            Quaternion target = Quaternion.Euler(0f, kv.Value.Value, 0f);
+            go.transform.localRotation = Quaternion.RotateTowards(go.transform.localRotation, target,
+                                                                  turnSpeed * Time.unscaledDeltaTime);
+            if (Quaternion.Angle(go.transform.localRotation, target) < 0.1f)
+            {
+                go.transform.localRotation = target;
+                done.Add(kv.Key);
+            }
+        }
+        foreach (int k in done) turning.Remove(k);
+    }
+
+    // ------------------------------------------------------------ panel
+
+    void OnGUI()
+    {
+        if (panelAlpha <= 0.01f || selObject == null) return;
+        Camera cam = View;
+        if (cam == null) return;
+        SetupStyles();
+
+        // anchor: beside the object (to the right as seen from the camera), a bit below its top
+        Bounds b;
+        if (!WorldBounds(selObject, out b)) b = new Bounds(spawner.CellToWorld(selRow, selCol) + Vector3.up * 0.5f, Vector3.one);
+        Vector3 right = cam.transform.right;
+        right.y = 0f;
+        right.Normalize();
+        float radius = Mathf.Max(b.extents.x, b.extents.z);
+        float y = Mathf.Clamp(b.min.y + b.size.y * 0.7f, 0.6f, 1.8f);
+        Vector3 anchor = new Vector3(b.center.x, y, b.center.z) + right * (radius + 0.15f);
+        Vector3 sp = cam.WorldToScreenPoint(anchor);
+        if (sp.z <= 0f) return;
+
+        const float w = 230f, h = 96f;
+        float x = Mathf.Clamp(sp.x + 8f, 8f, Screen.width - w - 8f);
+        float top = Mathf.Clamp(Screen.height - sp.y - h * 0.5f, 8f, Screen.height - h - 8f);
+        Color old = GUI.color;
+        GUI.color = new Color(1f, 1f, 1f, panelAlpha);
+        GUI.DrawTexture(new Rect(x, top, w, h), panelBg);
+
+        var info = selObject.GetComponent<GeneratedObjectInfo>();
+        string name = info != null && !string.IsNullOrEmpty(info.label) ? info.label : spawner.BlockIdAt(selRow, selCol);
+        float yaw = spawner.GetYaw(selRow, selCol);
+        GUI.Label(new Rect(x + 10f, top + 6f, w - 20f, 20f),
+                  name + "   <color=#bbbbbb>" + Mathf.RoundToInt(yaw) + "°</color>", titleStyle);
+        Row(x + 10f, top + 32f, squareIcon, "Turn left");
+        Row(x + 10f, top + 62f, circleIcon, "Turn right");
+        GUI.color = old;
+    }
+
+    void Row(float x, float y, Texture2D icon, string text)
+    {
+        GUI.DrawTexture(new Rect(x, y, 24f, 24f), icon);
+        GUI.Label(new Rect(x + 32f, y + 2f, 180f, 22f), text, rowStyle);
+    }
+
+    static bool WorldBounds(GameObject go, out Bounds b)
+    {
+        b = new Bounds();
+        bool any = false;
+        foreach (Renderer r in go.GetComponentsInChildren<Renderer>())
+        {
+            if (!any) { b = r.bounds; any = true; }
+            else b.Encapsulate(r.bounds);
+        }
+        return any;
+    }
+
+    void SetupStyles()
+    {
+        if (titleStyle != null) return;
+        titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 15, fontStyle = FontStyle.Bold, richText = true };
+        titleStyle.normal.textColor = Color.white;
+        rowStyle = new GUIStyle(GUI.skin.label) { fontSize = 15 };
+        rowStyle.normal.textColor = new Color(0.95f, 0.95f, 0.95f);
+        panelBg = new Texture2D(1, 1);
+        panelBg.SetPixel(0, 0, new Color(0.08f, 0.08f, 0.1f, 0.72f));
+        panelBg.Apply();
+        squareIcon = MakeIcon(false, SquareColor);
+        circleIcon = MakeIcon(true, CircleColor);
+    }
+
+    /// <summary>A 48 px button icon: a square or circle outline on a dark disc, like the DualSense face buttons.</summary>
+    static Texture2D MakeIcon(bool circle, Color color)
+    {
+        const int n = 48;
+        var tex = new Texture2D(n, n, TextureFormat.RGBA32, false);
+        tex.filterMode = FilterMode.Bilinear;
+        var px = new Color[n * n];
+        float c = (n - 1) * 0.5f;
+        for (int yy = 0; yy < n; yy++)
+            for (int xx = 0; xx < n; xx++)
+            {
+                float dx = xx - c, dy = yy - c;
+                float r = Mathf.Sqrt(dx * dx + dy * dy);
+                float disc = Mathf.Clamp01(c - r + 0.5f);                       // dark round button
+                float shape;
+                if (circle)
+                    shape = Mathf.Clamp01(1.6f - Mathf.Abs(r - n * 0.24f));       // ring
+                else
+                {
+                    float d = Mathf.Max(Mathf.Abs(dx), Mathf.Abs(dy));
+                    shape = Mathf.Clamp01(1.6f - Mathf.Abs(d - n * 0.2f));        // square outline
+                }
+                Color bg = new Color(0.15f, 0.15f, 0.17f, disc);
+                px[yy * n + xx] = Color.Lerp(bg, new Color(color.r, color.g, color.b, disc), shape);
+            }
+        tex.SetPixels(px);
+        tex.Apply();
+        return tex;
+    }
+}

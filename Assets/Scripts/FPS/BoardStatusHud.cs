@@ -113,9 +113,13 @@ public class BoardStatusHud : MonoBehaviour
     void AppendControls()
     {
         bool jump = player == null || player.enableJump;
-        sb.Append("\n\nClick: capture mouse   Esc: release");
-        sb.Append("\nWASD: walk   Shift (hold): run").Append(jump ? "   Space: jump" : "")
-          .Append("   Mouse: look   Backspace: back to start");
+        if (player != null && player.keyboardMouseControls)
+        {
+            sb.Append("\n\nClick: capture mouse   Esc: release");
+            sb.Append("\nWASD: walk   Shift (hold): run").Append(jump ? "   Space: jump" : "")
+              .Append("   Mouse: look   Backspace: back to start");
+        }
+        else sb.Append("\n\nMovement: gamepad only (Keyboard Mouse Controls is off)");
 #if ENABLE_INPUT_SYSTEM
         Gamepad gp = Gamepad.current;
         if (gp != null)
@@ -127,6 +131,8 @@ public class BoardStatusHud : MonoBehaviour
               .Append(jump ? (ps ? "   X: jump" : "   A: jump") : "")
               .Append("   R-stick: look   ").Append(ps ? "Create" : "View").Append(": back to start");
             sb.Append(ps ? "   Touchpad: panel   Options: debug mode" : "   Menu: debug mode");
+            sb.Append(ps ? "\n  Near an object: Square turn left, Circle turn right"
+                         : "\n  Near an object: X turn left, B turn right");
         }
 #endif
     }

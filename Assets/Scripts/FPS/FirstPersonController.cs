@@ -1,13 +1,15 @@
 // FirstPersonController.cs
 // First-person player for the desktop scene (PopBlocks_FPS): walk around the life-size pop-up room.
 //
-// Controls (keyboard + mouse and a gamepad work at the same time)
-//  - Click the Game view to capture the mouse, Esc to release it (clicks on on-screen panels do not capture it).
-//  - While the prompt bar is open (PromptBar.IsTyping) keyboard, mouse and gamepad do not move the player.
-//  - Keyboard + mouse: WASD or arrow keys walk, hold Shift to run, Space jumps, mouse looks around,
-//    Backspace goes back to the start point.
-//  - Gamepad, e.g. a PS5 DualSense: left stick walks, click L3 (left stick) to run, X (Cross) jumps,
+// Controls: the gamepad (a PS5 DualSense) moves the player. Keyboard + mouse movement is off by default
+// (keyboardMouseControls); the keyboard still types prompts (Enter) and toggles the panels (L, F1), and the mouse
+// stays free for clicking the prompt bar.
+//  - While the prompt bar is open (PromptBar.IsTyping) the gamepad does not move the player.
+//  - Gamepad: left stick walks, click L3 (left stick) to run, X (Cross) jumps,
 //    right stick looks around, Create goes back to the start point.
+//    Square / Circle turn the object you stand next to (BlockRotator).
+//  - With keyboardMouseControls on: click the Game view to capture the mouse, Esc to release it,
+//    WASD or arrow keys walk, hold Shift to run, Space jumps, mouse looks around, Backspace goes back to the start.
 //    L3 is a toggle by default: one click starts running, it stops when you stop moving or click again.
 //    Turn off L3 Run Toggle to run only while L3 is held.
 //    DualSenseSupport adds light bar, rumble and touchpad extras; it is added by itself (autoAddDualSenseSupport).
@@ -64,12 +66,18 @@ public class FirstPersonController : MonoBehaviour
     public bool invertY = false;
     [Tooltip("How far up or down you can look (degrees)")]
     public float pitchLimit = 85f;
-    [Tooltip("Capture the mouse as soon as Play starts (otherwise click the Game view)")]
+    [Tooltip("Capture the mouse as soon as Play starts (only with Keyboard Mouse Controls)")]
     public bool lockCursorOnStart = true;
+
+    [Header("Keyboard and mouse")]
+    [Tooltip("Off (default): only the gamepad moves the player; the mouse stays free. On: WASD / Shift / Space / mouse look / Backspace too")]
+    public bool keyboardMouseControls = false;
 
     [Header("Gamepad")]
     [Tooltip("Add DualSenseSupport (Console log, light bar, rumble) when the scene has none")]
     public bool autoAddDualSenseSupport = true;
+    [Tooltip("Add BlockRotator (Square / Circle turn the object you stand next to) when the scene has none")]
+    public bool autoAddBlockRotator = true;
 
     /// <summary>False = the player ignores keyboard, mouse and gamepad (gravity still works). PromptBar sets it while typing.</summary>
     public bool InputEnabled { get; set; } = true;
@@ -112,11 +120,16 @@ public class FirstPersonController : MonoBehaviour
         spawnYaw = yaw;
         if (autoAddDualSenseSupport && FindFirstObjectByType<DualSenseSupport>() == null)
             gameObject.AddComponent<DualSenseSupport>();
+        if (autoAddBlockRotator && FindFirstObjectByType<BlockRotator>() == null)
+        {
+            var rotator = gameObject.AddComponent<BlockRotator>();
+            if (cameraTransform != null) rotator.viewer = cameraTransform.GetComponent<Camera>();
+        }
     }
 
     void Start()
     {
-        if (lockCursorOnStart) SetCursorLocked(true);
+        SetCursorLocked(keyboardMouseControls && lockCursorOnStart);
     }
 
     void OnDisable()
@@ -138,7 +151,8 @@ public class FirstPersonController : MonoBehaviour
         bool active = InputEnabled && !PromptBar.IsTyping;
         if (active)
         {
-            UpdateCursor();
+            if (keyboardMouseControls) UpdateCursor();
+            else if (CursorLocked) SetCursorLocked(false);
             Look();
         }
         Move(active);
@@ -215,9 +229,10 @@ public class FirstPersonController : MonoBehaviour
 #if ENABLE_INPUT_SYSTEM
         Keyboard k = Keyboard.current;
         Gamepad g = Gamepad.current;
-        return (k != null && k.backspaceKey.wasPressedThisFrame) || (g != null && g.selectButton.wasPressedThisFrame);
+        return (keyboardMouseControls && k != null && k.backspaceKey.wasPressedThisFrame) ||
+               (g != null && g.selectButton.wasPressedThisFrame);
 #else
-        return Input.GetKeyDown(KeyCode.Backspace);
+        return keyboardMouseControls && Input.GetKeyDown(KeyCode.Backspace);
 #endif
     }
 
@@ -226,11 +241,11 @@ public class FirstPersonController : MonoBehaviour
         Vector2 d = Vector2.zero;   // degrees to turn this frame
 #if ENABLE_INPUT_SYSTEM
         Mouse m = Mouse.current;
-        if (m != null && CursorLocked) d += m.delta.ReadValue() * mouseSensitivity;
+        if (keyboardMouseControls && m != null && CursorLocked) d += m.delta.ReadValue() * mouseSensitivity;
         Gamepad g = Gamepad.current;
         if (g != null) d += g.rightStick.ReadValue() * (gamepadLookSpeed * Time.deltaTime);
 #else
-        if (CursorLocked) d += new Vector2(Input.GetAxisRaw("Mouse X"), Input.GetAxisRaw("Mouse Y")) * (mouseSensitivity * 20f);
+        if (keyboardMouseControls && CursorLocked) d += new Vector2(Input.GetAxisRaw("Mouse X"), Input.GetAxisRaw("Mouse Y")) * (mouseSensitivity * 20f);
 #endif
         yaw += d.x;
         pitch = Mathf.Clamp(pitch + (invertY ? d.y : -d.y), -pitchLimit, pitchLimit);
@@ -251,7 +266,7 @@ public class FirstPersonController : MonoBehaviour
         else
         {
 #if ENABLE_INPUT_SYSTEM
-            Keyboard k = Keyboard.current;
+            Keyboard k = keyboardMouseControls ? Keyboard.current : null;
             if (k != null)
             {
                 if (k.wKey.isPressed || k.upArrowKey.isPressed) input.y += 1f;
@@ -271,9 +286,12 @@ public class FirstPersonController : MonoBehaviour
             }
             else stickRun = false;
 #else
-            input = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
-            shiftRun = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-            jump = Input.GetKeyDown(KeyCode.Space);
+            if (keyboardMouseControls)
+            {
+                input = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+                shiftRun = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+                jump = Input.GetKeyDown(KeyCode.Space);
+            }
 #endif
         }
         input = Vector2.ClampMagnitude(input, 1f);

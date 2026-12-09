@@ -111,23 +111,44 @@ public class PopBlocksRoom : MonoBehaviour
     {
         if (transform.Find(RootName) == null || builtKey != SizeKey()) Build();
         if (player != null && movePlayerToEntrance) player.TeleportTo(EntrancePoint(), EntranceYaw(), true);
-        if (gen != null && (gen.FloorColor.HasValue || gen.WallColor.HasValue)) OnSceneColors(gen.FloorColor, gen.WallColor);
+        HookGeneration();
     }
 
     void OnEnable()
     {
-        gen = generation != null ? generation : FindFirstObjectByType<GenerationClient>();
-        if (gen != null) gen.SceneColorsChanged += OnSceneColors;
+        HookGeneration();
     }
 
     void OnDisable()
     {
         if (gen != null) gen.SceneColorsChanged -= OnSceneColors;
+        gen = null;
+    }
+
+    void Update()
+    {
+        // The GenerationClient may be added during Play (PromptBar adds one when the scene has none),
+        // after this room started: look for it once a second until it is there.
+        if (gen == null && usePromptColors && Time.unscaledTime >= nextHookTry)
+        {
+            nextHookTry = Time.unscaledTime + 1f;
+            HookGeneration();
+        }
+    }
+
+    void HookGeneration()
+    {
+        if (gen != null || !Application.isPlaying) return;
+        gen = generation != null ? generation : FindFirstObjectByType<GenerationClient>();
+        if (gen == null) return;
+        gen.SceneColorsChanged += OnSceneColors;
+        if (gen.FloorColor.HasValue || gen.WallColor.HasValue) OnSceneColors(gen.FloorColor, gen.WallColor);
     }
 
     // ------------------------------------------------------------ style colours
 
     GenerationClient gen;
+    float nextHookTry;
     Color? floorStyle, wallStyle;
     readonly System.Collections.Generic.Dictionary<Renderer, Color> ownColors =
         new System.Collections.Generic.Dictionary<Renderer, Color>();
