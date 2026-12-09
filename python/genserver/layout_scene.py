@@ -82,7 +82,7 @@ SCENE_PROMPT = (
     "Each coloured {noun} marks the spot of one piece of furniture or object. {replace} "
     "The arrangement of the room, seen from the entrance: {arrangement}. "
     "Every object must look like the real thing, in its natural real-world size and shape, with realistic materials, "
-    "textures, details and lighting that suit the style. {leftover} No people, no text.")
+    "textures, details and lighting that suit the style. {leftover} No people or human figures, no text.")
 MARKER_TEXT = {   # (how to replace, what must not be left)
     "flat": ("Replace every coloured square with its object, standing directly on the floor exactly where the square is.",
              "No coloured squares, rugs, mats, cubes, plinths or pedestals left."),
@@ -108,11 +108,11 @@ def scene_prompt(job, boxes, types):
 OBJECT_PROMPT = (
     "Product photo of the {label} in the centre of the reference photo: the same object with the same shape, "
     "materials and colours, shown alone and whole, three-quarter front view from slightly above, on a plain white "
-    "background, soft even studio lighting, no floor, no other objects, no people, no text. {detail}")
+    "background, soft even studio lighting, no floor, no other objects, no people or human figures, no text. {detail}")
 OBJECT_FROM_SCENE_PROMPT = (
     "Product photo of a {label} that belongs in the reference photo: the same style, materials and colours as the "
     "room in the photo, shown alone and whole, three-quarter front view from slightly above, on a plain white "
-    "background, soft even studio lighting, no floor, no other objects, no people, no text. {detail}")
+    "background, soft even studio lighting, no floor, no other objects, no people or human figures, no text. {detail}")
 
 
 def emit(rec):

@@ -55,6 +55,44 @@ ROLE_HEIGHTS = [(("counter", "desk"), 1.0), (("plant", "tree", "flower"), 1.3), 
                 (("house", "booth", "kiosk"), 1.8)]
 
 
+# Objects only, never people: a block whose role or plan names a person or a human-like figure ("character",
+# "display figure", a mannequin ...) becomes an object. Words after "no" / "without" are ignored ("no people").
+PERSON_WORDS = re.compile(
+    r"\b(person|persons|people|man|men|woman|women|boy|boys|girl|girls|child|children|kid|kids|human(?![- ]?sized?\b)|humans|humanoid|"
+    r"character|characters|figure|figures|figurine|figurines|mannequin|mannequins|manikin|manikins|dummy|dummies|"
+    r"dress forms?|torso|torsos|statue|statues|bust|busts|doll|dolls|android|androids|cyborg|cyborgs|soldier|soldiers|"
+    r"knight|knights|warrior|warriors|ninja|samurai|avatar|npc|customer|customers|shopper|shoppers|clerk|cashier|"
+    r"shopkeeper|scarecrow|astronaut)\b|사람|캐릭터|마네킹|인형|동상|인물|피규어", re.IGNORECASE)
+NEGATED = re.compile(r"\b(no|without|not|never|free of)\b(\W+\w+){1,3}", re.IGNORECASE)
+
+
+def looks_like_person(*texts):
+    """True when the text names a person or a human-like figure (ignoring "no people", "without a mannequin" ...)."""
+    text = " ".join(t for t in texts if isinstance(t, str))
+    return bool(PERSON_WORDS.search(NEGATED.sub(" ", text)))
+
+
+def object_instead_of_person(concept):
+    """(label, prompt, height) of the object that replaces a person or figure in this concept."""
+    c = (concept or "").lower()
+    if re.search(r"cloth|fashion|apparel|boutique|outfit|garment|wear|dress|옷|의류|패션", c):
+        return "clothing rack", f"a free-standing clothing rack with a few garments on hangers, in the style of {concept}", 1.5
+    if re.search(r"book|librar|read|책|서점|도서", c):
+        return "book display stand", f"a free-standing book display stand with a few books, in the style of {concept}", 1.3
+    return "display stand", f"a free-standing display stand showing a few products, in the style of {concept}", 1.2
+
+
+def drop_people(plan, concept, max_h, job=None):
+    """Turns every planned person or figure into an object (see object_instead_of_person)."""
+    for tid, o in (plan.get("objects") or {}).items():
+        if isinstance(o, dict) and looks_like_person(o.get("label"), o.get("prompt")):
+            label, prompt, h = object_instead_of_person(concept)
+            if job is not None:
+                job.note(f"{tid}: '{o.get('label')}' is a person or figure; objects only, so it becomes a {label}")
+            o.update(label=label, prompt=prompt, height_m=min(h, max_h))
+    return plan
+
+
 def default_height(role, max_h):
     low = (role or "").lower()
     for words, h in ROLE_HEIGHTS:
@@ -135,6 +173,10 @@ Block types to plan:
 For every block type decide what it becomes under this concept. Keep the meaning of its role hint
 (a "tree" stays a tree) but restyle it for the concept. Without a role hint, choose something that
 suits the concept and where the type stands. Pick ONE coherent palette of 5-7 colours for the scene.
+Objects only, never people: no person, character, mannequin, dress form, statue or bust of a person, doll,
+figurine or humanoid robot, not even as decoration or on display. A role hint that names a person or a
+character (for example "character" or "display figure") becomes an object that suits the concept instead,
+for example a clothing rack, a display stand with products, a themed sign or a piece of decor.
 
 Output ONE JSON object and nothing else (no prose, no markdown fence):
 {{"title": "<2-4 word name of the concept, same language as CONCEPT>",
@@ -515,6 +557,9 @@ def _generate(ctx, job):
     for t in types:
         k = obj_key(mode, concept, req, t, mesh_engine(ctx))
         meta = ctx.cache_get(k) if use_cache else None
+        if meta and looks_like_person(meta.get("label"), meta.get("prompt")):
+            job.note(f"{t['id']}: the stored '{meta.get('label')}' is a person or figure; making an object instead")
+            meta = None
         if meta:
             finish(ctx, job, t["id"], cached=True,
                    **{f: meta[f] for f in ("kind", "label", "prompt", "files", "height_m", "image_prompt") if f in meta})
@@ -566,6 +611,7 @@ def _generate(ctx, job):
         merged["objects"] = dict(base.get("objects", {}))
         merged["objects"].update(plan["objects"])
         plan = merged
+    drop_people(plan, concept, req["max_height"], job)   # objects only (also fixes plans saved before this rule)
     ctx.save_json(os.path.join(ctx.plans_dir, pk + ".json"), plan)
     job.set_scene(plan)
     if mode == "layout":
@@ -634,7 +680,8 @@ def art_direction_prompt(concept, plan, items):
 Each object below will be drawn alone as a product photo by an image model and then turned into a 3D model.
 For every object write the image prompt so that the object clearly belongs in this photo: the same materials,
 colours, finishes and style. Describe the whole object (shape, parts, materials, colours, texture), in English,
-one or two sentences, no background, no people, no text on it. Keep each object's function from its label.
+one or two sentences, no background, no people or human figures (no mannequins), no text on it. Keep each object's
+function from its label.
 Also give its real height in metres (at most {plan.get("max_height", 2.4)}).
 
 Objects:
