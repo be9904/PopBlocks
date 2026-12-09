@@ -3,13 +3,14 @@
 // When the player comes close to an object on the board (within Show Distance of its cell centre, and roughly in
 // front of the camera), a small panel appears next to the object:
 //
-//   [Square]  Turn left   (counterclockwise, seen from above)
-//   [Circle]  Turn right  (clockwise)
+//   [Square]    Turn left   (counterclockwise seen from above, while held)
+//   [Circle]    Turn right  (clockwise, while held)
+//   [Triangle]  Reset       (back to 0 degrees)
 //
-// Each press turns by Step Degrees with a short animation; holding the button keeps turning.
-// The angle is stored by BlockBoardSpawner for the block on that cell (SetYaw / Turn), so it stays when the
-// object is generated again for a new prompt, and when the same block is lifted and put back on the same cell.
-// Square = buttonWest and Circle = buttonEast in the Input System (X and B on an Xbox pad).
+// The object turns at Turn Speed while the button is held and stops when it is released.
+// BlockBoardSpawner keeps the angle for that block (SetYaw / Turn): it stays when the object is generated again
+// for a new prompt, and it moves with the block when the block is moved to another cell.
+// Square = buttonWest, Circle = buttonEast, Triangle = buttonNorth in the Input System (X, B, Y on an Xbox pad).
 // FirstPersonController adds this component by itself (autoAddBlockRotator).
 
 using System.Collections.Generic;
@@ -36,26 +37,22 @@ public class BlockRotator : MonoBehaviour
     public bool onlyGeneratedObjects = false;
 
     [Header("Turning")]
-    [Tooltip("Degrees per button press")]
-    public float stepDegrees = 45f;
-    [Tooltip("Animation speed (degrees per second)")]
-    public float turnSpeed = 360f;
-    [Tooltip("Hold a button this long to start turning again and again (s)")]
-    public float repeatDelay = 0.45f;
-    [Tooltip("Then one step every ... seconds")]
-    public float repeatInterval = 0.22f;
+    [Tooltip("Degrees per second while Square or Circle is held")]
+    public float turnSpeed = 90f;
+    [Tooltip("Degrees per second when Triangle turns the object back to 0")]
+    public float resetSpeed = 360f;
 
     int selRow = -1, selCol = -1;
     GameObject selObject;
     float panelAlpha;
-    float holdTime, nextRepeat;
-    readonly Dictionary<int, KeyValuePair<GameObject, float>> turning = new Dictionary<int, KeyValuePair<GameObject, float>>();
+    readonly HashSet<int> resetting = new HashSet<int>();   // cells turning back to 0 (row * 100 + col)
 
-    Texture2D squareIcon, circleIcon, panelBg;
+    Texture2D squareIcon, circleIcon, triangleIcon, panelBg;
     GUIStyle titleStyle, rowStyle;
 
     static readonly Color SquareColor = new Color(0.93f, 0.55f, 0.78f);   // DualSense button colours
     static readonly Color CircleColor = new Color(1.00f, 0.40f, 0.40f);
+    static readonly Color TriangleColor = new Color(0.30f, 0.82f, 0.68f);
 
     /// <summary>Cell of the object the panel is for, or (-1, -1).</summary>
     public Vector2Int Selected { get { return new Vector2Int(selCol, selRow); } }
@@ -72,6 +69,7 @@ public class BlockRotator : MonoBehaviour
     {
         if (squareIcon != null) Destroy(squareIcon);
         if (circleIcon != null) Destroy(circleIcon);
+        if (triangleIcon != null) Destroy(triangleIcon);
         if (panelBg != null) Destroy(panelBg);
     }
 
@@ -83,7 +81,7 @@ public class BlockRotator : MonoBehaviour
         Select();
         panelAlpha = Mathf.MoveTowards(panelAlpha, selObject != null ? 1f : 0f, Time.unscaledDeltaTime * 6f);
         if (selObject != null && !PromptBar.IsTyping) ReadButtons();
-        Animate();
+        AnimateResets();
     }
 
     // ------------------------------------------------------------ which object
@@ -128,7 +126,6 @@ public class BlockRotator : MonoBehaviour
     {
         selRow = selCol = -1;
         selObject = null;
-        holdTime = 0f;
     }
 
     // ------------------------------------------------------------ buttons
@@ -138,53 +135,40 @@ public class BlockRotator : MonoBehaviour
 #if ENABLE_INPUT_SYSTEM
         Gamepad g = Gamepad.current;
         if (g == null) return;
-        int dir = 0;
-        if (g.buttonWest.wasPressedThisFrame) dir = -1;        // Square: counterclockwise
-        else if (g.buttonEast.wasPressedThisFrame) dir = 1;    // Circle: clockwise
+        int key = selRow * 100 + selCol;
+        if (g.buttonNorth.wasPressedThisFrame) resetting.Add(key);          // Triangle: back to 0
+        int dir = (g.buttonEast.isPressed ? 1 : 0) - (g.buttonWest.isPressed ? 1 : 0);   // Circle: clockwise, Square: counter
         if (dir != 0)
         {
-            TurnSelected(dir);
-            holdTime = 0f;
-            nextRepeat = repeatDelay;
-            return;
-        }
-        int held = g.buttonWest.isPressed ? -1 : g.buttonEast.isPressed ? 1 : 0;
-        if (held == 0) { holdTime = 0f; return; }
-        holdTime += Time.unscaledDeltaTime;
-        if (holdTime >= nextRepeat)
-        {
-            TurnSelected(held);
-            nextRepeat += Mathf.Max(0.05f, repeatInterval);
+            resetting.Remove(key);                                          // turning by hand stops a reset
+            spawner.Turn(selRow, selCol, dir * turnSpeed * Time.unscaledDeltaTime);
         }
 #endif
     }
 
-    /// <summary>Turns the selected object one step: -1 = counterclockwise (Square), 1 = clockwise (Circle).</summary>
-    public void TurnSelected(int direction)
+    /// <summary>Turns the selected object back to 0 degrees (what Triangle does).</summary>
+    public void ResetSelected()
     {
-        if (selRow < 0 || selObject == null) return;
-        float target = spawner.Turn(selRow, selCol, direction * stepDegrees, false);
-        turning[selRow * 100 + selCol] = new KeyValuePair<GameObject, float>(selObject, target);
+        if (selRow >= 0) resetting.Add(selRow * 100 + selCol);
     }
 
-    void Animate()
+    void AnimateResets()
     {
-        if (turning.Count == 0) return;
+        if (resetting.Count == 0) return;
         var done = new List<int>();
-        foreach (var kv in turning)
+        foreach (int key in resetting)
         {
-            GameObject go = kv.Value.Key;
-            if (go == null) { done.Add(kv.Key); continue; }       // spawned again: the spawner already set the angle
-            Quaternion target = Quaternion.Euler(0f, kv.Value.Value, 0f);
-            go.transform.localRotation = Quaternion.RotateTowards(go.transform.localRotation, target,
-                                                                  turnSpeed * Time.unscaledDeltaTime);
-            if (Quaternion.Angle(go.transform.localRotation, target) < 0.1f)
+            int row = key / 100, col = key % 100;
+            if (spawner.GetSpawned(row, col) == null) { done.Add(key); continue; }   // the block was lifted
+            float yaw = Mathf.MoveTowardsAngle(spawner.GetYaw(row, col), 0f, resetSpeed * Time.unscaledDeltaTime);
+            spawner.SetYaw(row, col, yaw);
+            if (Mathf.Abs(Mathf.DeltaAngle(yaw, 0f)) < 0.01f)
             {
-                go.transform.localRotation = target;
-                done.Add(kv.Key);
+                spawner.SetYaw(row, col, 0f);
+                done.Add(key);
             }
         }
-        foreach (int k in done) turning.Remove(k);
+        foreach (int k in done) resetting.Remove(k);
     }
 
     // ------------------------------------------------------------ panel
@@ -208,7 +192,7 @@ public class BlockRotator : MonoBehaviour
         Vector3 sp = cam.WorldToScreenPoint(anchor);
         if (sp.z <= 0f) return;
 
-        const float w = 230f, h = 96f;
+        const float w = 200f, h = 124f;
         float x = Mathf.Clamp(sp.x + 8f, 8f, Screen.width - w - 8f);
         float top = Mathf.Clamp(Screen.height - sp.y - h * 0.5f, 8f, Screen.height - h - 8f);
         Color old = GUI.color;
@@ -217,11 +201,10 @@ public class BlockRotator : MonoBehaviour
 
         var info = selObject.GetComponent<GeneratedObjectInfo>();
         string name = info != null && !string.IsNullOrEmpty(info.label) ? info.label : spawner.BlockIdAt(selRow, selCol);
-        float yaw = spawner.GetYaw(selRow, selCol);
-        GUI.Label(new Rect(x + 10f, top + 6f, w - 20f, 20f),
-                  name + "   <color=#bbbbbb>" + Mathf.RoundToInt(yaw) + "°</color>", titleStyle);
+        GUI.Label(new Rect(x + 10f, top + 6f, w - 20f, 20f), name, titleStyle);
         Row(x + 10f, top + 32f, squareIcon, "Turn left");
         Row(x + 10f, top + 62f, circleIcon, "Turn right");
+        Row(x + 10f, top + 92f, triangleIcon, "Reset");
         GUI.color = old;
     }
 
@@ -251,14 +234,15 @@ public class BlockRotator : MonoBehaviour
         rowStyle = new GUIStyle(GUI.skin.label) { fontSize = 15 };
         rowStyle.normal.textColor = new Color(0.95f, 0.95f, 0.95f);
         panelBg = new Texture2D(1, 1);
-        panelBg.SetPixel(0, 0, new Color(0.08f, 0.08f, 0.1f, 0.72f));
+        panelBg.SetPixel(0, 0, new Color(0.45f, 0.45f, 0.48f, 0.38f));   // light see-through gray
         panelBg.Apply();
-        squareIcon = MakeIcon(false, SquareColor);
-        circleIcon = MakeIcon(true, CircleColor);
+        squareIcon = MakeIcon(0, SquareColor);
+        circleIcon = MakeIcon(1, CircleColor);
+        triangleIcon = MakeIcon(2, TriangleColor);
     }
 
-    /// <summary>A 48 px button icon: a square or circle outline on a dark disc, like the DualSense face buttons.</summary>
-    static Texture2D MakeIcon(bool circle, Color color)
+    /// <summary>A 48 px button icon (0 square, 1 circle, 2 triangle outline) on a dark disc, like the DualSense face buttons.</summary>
+    static Texture2D MakeIcon(int shapeKind, Color color)
     {
         const int n = 48;
         var tex = new Texture2D(n, n, TextureFormat.RGBA32, false);
@@ -272,8 +256,10 @@ public class BlockRotator : MonoBehaviour
                 float r = Mathf.Sqrt(dx * dx + dy * dy);
                 float disc = Mathf.Clamp01(c - r + 0.5f);                       // dark round button
                 float shape;
-                if (circle)
+                if (shapeKind == 1)
                     shape = Mathf.Clamp01(1.6f - Mathf.Abs(r - n * 0.24f));       // ring
+                else if (shapeKind == 2)
+                    shape = Mathf.Clamp01(1.6f - Mathf.Abs(TriangleDistance(dx, dy + n * 0.06f, n * 0.25f)));
                 else
                 {
                     float d = Mathf.Max(Mathf.Abs(dx), Mathf.Abs(dy));
@@ -285,5 +271,17 @@ public class BlockRotator : MonoBehaviour
         tex.SetPixels(px);
         tex.Apply();
         return tex;
+    }
+
+    /// <summary>Signed distance (pixels) to an upward equilateral triangle centred at 0 with circumradius r
+    /// (texture y goes up, so the tip is at +y).</summary>
+    static float TriangleDistance(float x, float y, float r)
+    {
+        // the three edge lines of the triangle; inside = all negative; distance = the largest
+        float d = -y - r * 0.5f;                                         // bottom edge
+        float s = 0.8660254f, c = 0.5f;                                  // sin 60, cos 60
+        d = Mathf.Max(d, s * x + c * y - r * 0.5f);                      // right edge
+        d = Mathf.Max(d, -s * x + c * y - r * 0.5f);                     // left edge
+        return d;
     }
 }

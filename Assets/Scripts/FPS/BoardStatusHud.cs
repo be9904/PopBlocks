@@ -131,8 +131,8 @@ public class BoardStatusHud : MonoBehaviour
               .Append(jump ? (ps ? "   X: jump" : "   A: jump") : "")
               .Append("   R-stick: look   ").Append(ps ? "Create" : "View").Append(": back to start");
             sb.Append(ps ? "   Touchpad: panel   Options: debug mode" : "   Menu: debug mode");
-            sb.Append(ps ? "\n  Near an object: Square turn left, Circle turn right"
-                         : "\n  Near an object: X turn left, B turn right");
+            sb.Append(ps ? "\n  Near an object: hold Square / Circle to turn it, Triangle: back to 0"
+                         : "\n  Near an object: hold X / B to turn it, Y: back to 0");
         }
 #endif
     }
