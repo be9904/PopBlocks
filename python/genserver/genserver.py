@@ -62,6 +62,17 @@ def missing_gpu_packages(python):
     return [m for m in r.stdout.strip().split(",") if m]
 
 
+def visible_gpus(python, gpu):
+    """How many CUDA GPUs torch sees with CUDA_VISIBLE_DEVICES=gpu (None if it cannot tell)."""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu))
+    try:
+        r = subprocess.run([python, "-c", "import torch; print(torch.cuda.device_count())"], capture_output=True,
+                           text=True, timeout=120, env=env)
+        return int(r.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
 def find_fbx_converter(path):
     """
     The .glb -> .fbx tool: ("blender", path) for a Blender program, ("python", path) for a Python with bpy,
@@ -196,6 +207,8 @@ class Server:
         venv_python = os.path.join(models, ".venv", "bin", "python")
         self.trellis_python = a.trellis_python or (venv_python if os.path.isfile(venv_python) else sys.executable)
         self.trellis_missing = missing_gpu_packages(self.trellis_python) if a.gpu else []
+        # checked once at start: torch must see the GPU (a container can lose it, or --gpu can name a missing one)
+        self.gpu_count = visible_gpus(self.trellis_python, a.gpu) if a.gpu and self.trellis_missing == [] else None
         self.trellis_script = a.trellis_script or os.path.join(models, "run_trellis.py")
         self.flux_script = a.flux_script or os.path.join(HERE, "flux_image.py")
         self.gpu = a.gpu
@@ -260,6 +273,9 @@ class Server:
             gpu_ok, gpu_why = False, "start with --gpu 0 on the GPU machine"
         elif self.trellis_missing is None:
             gpu_ok, gpu_why = False, f"cannot run {self.trellis_python} (see blockstage/models/setup_trellis.sh)"
+        elif self.gpu_count == 0:
+            gpu_ok, gpu_why = False, (f"torch sees no CUDA GPU with CUDA_VISIBLE_DEVICES={self.gpu} "
+                                      f"(check nvidia-smi in the container, and --gpu)")
         elif self.trellis_missing:
             gpu_ok, gpu_why = False, (f"{self.trellis_python} has no {', '.join(self.trellis_missing)} "
                                       f"(run blockstage/models/setup_trellis.sh with this Python)")
@@ -275,6 +291,8 @@ class Server:
     # -------- jobs
     def submit(self, body):
         req = normalise_request(body, self.a)
+        if req["mode"] == "layout":   # how blocks are drawn for FLUX: flat squares (default) or cubes
+            req["layout_marker"] = str(body.get("layout_marker") or self.a.layout_marker)
         types = derive_types(req)
         if not types:
             raise ValueError("nothing to generate: no block types in 'types' or 'blocks'")
@@ -470,6 +488,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = reachable from other devices on the network")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where files, plans and logs go")
+    ap.add_argument("--layout-marker", choices=["flat", "cube"], default="flat",
+                    help="layout mode: draw each block as a flat square on the floor (default) or as a cube")
     ap.add_argument("--runs-out", default=None, help="one folder per prompt + layout with pictures and 3D files (default: <out>/runs)")
     ap.add_argument("--blender", default=None,
                     help="for .glb -> .fbx: a Blender program (blender), a Python with the bpy module, or assimp (textures get lost) "

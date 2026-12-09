@@ -2,11 +2,12 @@
 
 Steps (genserver.py runs this for the "layout" mode):
   1) Draw the board as simple primitives: a gray board, the two room walls right behind column C1 and row R6
-     (beige), and one coloured box per placed block. All boxes are the same size, like the real blocks; only the
-     colour tells the block type. Fixed camera from the entrance (R1 side).
-  2) FLUX.2 klein turns that picture into a photo of the space in the prompt's style: same camera, and one real object
-     standing on the spot of every coloured box, in its natural size (the boxes only mark positions; the prompt
-     names what each colour is).
+     (beige), and one coloured marker per placed block: a flat square on the floor ("flat", default) or a cube
+     ("cube"). All markers are the same size, like the real blocks; only the colour tells the block type.
+     Fixed camera from the entrance (R1 side).
+  2) FLUX.2 klein turns that picture into a photo of the space in the prompt's style: same camera, the markers
+     removed, and one real object standing on the floor where each marker was, in its natural size (the prompt
+     names what each colour marks).
   3) For every block type, the space of one of its blocks (its cell, up to the object's planned height) is projected
      into the photo, that part is cut out, and
      FLUX.2 klein redraws that object alone on a white background (a product photo, for TRELLIS).
@@ -17,6 +18,8 @@ Steps (genserver.py runs this for the "layout" mode):
 Run with the Python that has torch + diffusers (the one blockstage/models/setup_trellis.sh installed into):
   CUDA_VISIBLE_DEVICES=0 python3 layout_scene.py --job job.json
   python3 layout_scene.py --demo [--out DIR]          # no GPU: draws an example layout and the crop boxes only
+  CUDA_VISIBLE_DEVICES=0 python3 layout_scene.py --compare --prompt "cozy book cafe" [--job job.json] [--out DIR]
+      # scene photo with each marker style (flat, cube) side by side in DIR/compare.png, to pick the better one
 
 Pictures go to out_dir (genserver: out/runs/<prompt>__<layout>/), all named after the message id ("prefix"), so they pile up in order:
   <id>_layout.png   the board drawing given to FLUX      <id>_scene.png         the FLUX photo of the space
@@ -65,17 +68,43 @@ BOARD = (150, 150, 155)
 BOARD_EDGE = (118, 118, 124)
 WALL = (218, 202, 176)          # the room walls behind C1 and R6 (beige, unlike any block colour)
 WALL_HEIGHT = 3.0               # metres (PopBlocksRoom's ceiling height)
-BLOCK_FOOTPRINT = 0.72   # box width and depth, share of a cell (all blocks the same)
-BLOCK_HEIGHT = 0.72      # box height, share of a cell
+BLOCK_FOOTPRINT = 0.72   # marker width and depth, share of a cell (all blocks the same)
+# How a block is drawn. FLUX.2 klein keeps the shapes of its input picture, so a coloured cube tends to stay a
+# cube (a plinth with a small object on top). "flat" draws a thin coloured square on the floor instead, which
+# only marks the spot. "cube" is the earlier drawing (box height = share of a cell).
+MARKERS = {"flat": {"height_m": 0.03, "noun": "square"}, "cube": {"height_share": 0.72, "noun": "cube"}}
+DEFAULT_MARKER = "flat"
 
 SCENE_PROMPT = (
     "Turn this simple colour-coded 3D layout into a photorealistic interior photograph of {concept}. {description} "
     "Keep exactly the same camera angle, the same floor area and the same two walls. The two beige walls are the "
-    "walls of the room: give them a wall finish and colour that suit the style. The coloured boxes only mark where objects stand; "
-    "they all have the same size on purpose. Put one real piece of furniture or object on the spot of every coloured "
-    "box, centred on it, in the natural real-world size and shape of that object: {legend}. Every object must look "
-    "like the real thing, not like a box or a plinth, with realistic materials, textures, details and lighting that "
-    "suit the style. The gray board becomes a real floor that suits the style. No coloured boxes left, no people, no text.")
+    "walls of the room: give them a wall finish and colour that suit the style. {markers} Every object must look "
+    "like the real thing, with realistic materials, textures, details and lighting that suit the style. The gray "
+    "board becomes a real floor that suits the style. {leftover} No people, no text.")
+MARKER_TEXT = {
+    "flat": ("The flat coloured squares on the floor are only position markers, not objects. Remove every coloured "
+             "square and, where each square was, put one real piece of furniture or object standing directly on the "
+             "floor, in its natural real-world size and shape: {legend}.",
+             "No coloured squares, rugs, mats, cubes, plinths or pedestals left."),
+    "cube": ("The coloured cubes are only position markers, not furniture. Remove every coloured cube completely and, "
+             "in the place of each cube, put one real piece of furniture or object standing directly on the floor "
+             "(nothing stands on top of a cube), in its natural real-world size and shape: {legend}.",
+             "No coloured cubes, blocks, plinths, pedestals or display stands left."),
+}
+
+
+def marker_of(job):
+    m = job.get("marker") or DEFAULT_MARKER
+    return m if m in MARKERS else DEFAULT_MARKER
+
+
+def scene_prompt(job, boxes, types):
+    m = marker_of(job)
+    markers, leftover = MARKER_TEXT[m]
+    text = SCENE_PROMPT.format(concept=job.get("prompt", ""), description=job.get("scene_description", ""),
+                               markers=markers.format(legend=legend_text(boxes, types, MARKERS[m]["noun"])),
+                               leftover=leftover)
+    return " ".join(text.split())
 OBJECT_PROMPT = (
     "Product photo of the {label} in the centre of the reference photo: the same object with the same shape, "
     "materials and colours, shown alone and whole, three-quarter front view from slightly above, on a plain white "
@@ -184,8 +213,9 @@ def render_layout(job, ss=2):
     max_h = float(job.get("max_height", 2.8))
     # planned real heights: not drawn (every box is the same), only used for the room above each box when cropping
     heights = {t["id"]: max(0.1, min(float(t.get("height_m") or 1.0), max_h)) for t in job.get("types", [])}
-    s = cell * BLOCK_FOOTPRINT                    # every block: the same box, like the real blocks
-    box_h = cell * BLOCK_HEIGHT
+    s = cell * BLOCK_FOOTPRINT                    # every block: the same marker, like the real blocks
+    mk = MARKERS[marker_of(job)]
+    box_h = mk["height_m"] if "height_m" in mk else cell * mk["height_share"]
     bw, bd = cols * cell, rows * cell
     top = max([heights.get(b["id"], 1.0) for b in job.get("blocks", [])] + [box_h])
     cam = fit_camera(W * ss, H * ss, bw, bd, top)
@@ -320,16 +350,21 @@ def crop_rect(bbox, W, H, pad=0.15, min_size=192):
     return [int(left), int(top), int(left + side), int(top + side)]
 
 
-def legend_text(boxes, types):
+def legend_text(boxes, types, noun="square"):
+    """'each red square marks a counter (about 1.0 m tall); the green square marks a plant (about 1.3 m tall)'"""
     labels = {t["id"]: (t.get("label") or t["id"]) for t in types}
+    heights = {t["id"]: t.get("height_m") for t in types}
     seen = {}
     for b in boxes:
         seen.setdefault(b["id"], b["colour"])
     parts = []
     for tid, colour in seen.items():
         n = sum(1 for b in boxes if b["id"] == tid)
-        parts.append(f"the {colour} box{'es are each' if n > 1 else ' is'} a {labels.get(tid, tid)}")
-    return "; ".join(parts) if parts else "there are no boxes, so keep the floor free"
+        size = f" (about {float(heights[tid]):.1f} m tall)" if heights.get(tid) else ""
+        label = labels.get(tid, tid)
+        what = f"{'an' if label[:1].lower() in 'aeiou' else 'a'} {label}{size}"
+        parts.append(f"each {colour} {noun} marks {what}" if n > 1 else f"the {colour} {noun} marks {what}")
+    return "; ".join(parts) if parts else f"there are no {noun}s, so keep the floor free"
 
 
 def save(img, path, preview=None):
@@ -374,11 +409,16 @@ def run(job, steps=4, render_only=False):
         save(layout, os.path.join(out_dir, prefix + "_crops.png"))
         return 0
 
-    import torch
-    from diffusers import Flux2KleinPipeline
-
     t0 = time.time()
-    pipe = Flux2KleinPipeline.from_pretrained("black-forest-labs/FLUX.2-klein-4B", torch_dtype=torch.bfloat16).to("cuda")
+    try:
+        import torch
+        from diffusers import Flux2KleinPipeline
+        pipe = Flux2KleinPipeline.from_pretrained("black-forest-labs/FLUX.2-klein-4B", torch_dtype=torch.bfloat16).to("cuda")
+    except Exception as e:  # tell genserver why (out of GPU memory, missing package, no model files ...)
+        import traceback
+        traceback.print_exc()
+        emit({"step": "scene", "ok": False, "error": f"FLUX could not start: {type(e).__name__}: {str(e)[:300]}"})
+        return 1
     load_s = round(time.time() - t0, 1)
     print(f"FLUX loaded in {load_s} s", file=sys.stderr)
 
@@ -388,8 +428,7 @@ def run(job, steps=4, render_only=False):
                     num_inference_steps=steps, generator=g).images[0]
 
     # 2) the scene photo, same camera as the layout
-    prompt = SCENE_PROMPT.format(concept=job.get("prompt", ""), description=job.get("scene_description", ""),
-                                 legend=legend_text(boxes, types))
+    prompt = scene_prompt(job, boxes, types)
     sp = os.path.join(out_dir, prefix + "_scene.png")
     info["scene_prompt"] = prompt
     try:
@@ -453,24 +492,76 @@ DEMO = {"prompt": "cozy coffee shop", "rows": 6, "cols": 4, "cell": 1.5, "max_he
                   {"id": "R47k", "label": "armchair", "height_m": 0.85}, {"id": "R100k", "label": "photo spot backdrop", "height_m": 2.0}]}
 
 
+def compare(job, out_dir, steps=4, seeds=(0, 1)):
+    """Scene photo for each marker style and seed, in one picture (top row: layouts, then one row per seed)."""
+    import torch
+    from diffusers import Flux2KleinPipeline
+    from PIL import ImageDraw as _D
+    t0 = time.time()
+    pipe = Flux2KleinPipeline.from_pretrained("black-forest-labs/FLUX.2-klein-4B", torch_dtype=torch.bfloat16).to("cuda")
+    print(f"FLUX loaded in {time.time() - t0:.1f} s", file=sys.stderr)
+    W, H = int(job.get("width", 1280)), int(job.get("height", 768))
+    os.makedirs(out_dir, exist_ok=True)
+    columns = []
+    for m in MARKERS:
+        jm = dict(job, marker=m)
+        layout, boxes, _ = render_layout(jm)
+        prompt = scene_prompt(jm, boxes, jm.get("types", []))
+        col = [(f"{m}: layout", layout)]
+        for sd in seeds:
+            g = torch.Generator("cuda").manual_seed(sd)
+            img = pipe(prompt=prompt, image=layout, height=H, width=W, guidance_scale=1.0,
+                       num_inference_steps=steps, generator=g).images[0].resize((W, H))
+            img.save(os.path.join(out_dir, f"compare_{m}_seed{sd}.png"))
+            col.append((f"{m}: seed {sd}", img))
+        with open(os.path.join(out_dir, f"compare_{m}_prompt.txt"), "w", encoding="utf-8") as f:
+            f.write(prompt + "\n")
+        columns.append(col)
+    tw, th = W // 2, H // 2
+    sheet = Image.new("RGB", (tw * len(columns), th * len(columns[0])), (255, 255, 255))
+    for ci, col in enumerate(columns):
+        for ri, (label, img) in enumerate(col):
+            sheet.paste(img.resize((tw, th)), (ci * tw, ri * th))
+            d = _D.Draw(sheet)
+            d.rectangle([ci * tw, ri * th, ci * tw + 170, ri * th + 22], fill=(0, 0, 0))
+            d.text((ci * tw + 6, ri * th + 5), label, fill=(255, 255, 255))
+    path = os.path.join(out_dir, "compare.png")
+    sheet.save(path)
+    print("compare sheet: " + path, file=sys.stderr)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--job", help="job JSON (see the top of this file)")
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--render-only", action="store_true", help="draw the layout and the crop boxes only (no GPU)")
     ap.add_argument("--demo", action="store_true", help="example board, layout only (no GPU)")
-    ap.add_argument("--out", default="out_layout_demo", help="folder for --demo")
+    ap.add_argument("--out", default="out_layout_demo", help="folder for --demo and --compare")
+    ap.add_argument("--marker", choices=sorted(MARKERS), help="how blocks are drawn (default: the job's, else flat)")
+    ap.add_argument("--compare", action="store_true", help="GPU: scene photo with each marker style, side by side")
+    ap.add_argument("--prompt", help="--compare / --demo: the concept text")
     a = ap.parse_args()
 
     # keep stdout for the JSON lines only
     sys.stdout = sys.stderr
-    if a.demo:
+    if a.demo or (a.compare and not a.job):
         job = dict(DEMO, out_dir=a.out, types=[dict(t, out=os.path.join(a.out, f"demo_{t['id']}.png")) for t in DEMO["types"]])
+    elif a.job:
+        with open(a.job, encoding="utf-8") as f:
+            job = json.load(f)
+    else:
+        ap.error("--job, --demo or --compare is needed")
+    if a.prompt:
+        job["prompt"] = a.prompt
+    if a.marker:
+        job["marker"] = a.marker
+    if a.demo:
         sys.exit(run(job, render_only=True))
-    if not a.job:
-        ap.error("--job or --demo is needed")
-    with open(a.job, encoding="utf-8") as f:
-        job = json.load(f)
+    if a.compare:
+        if not os.environ.get("CUDA_VISIBLE_DEVICES"):
+            sys.exit("refusing to run: set CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=0)")
+        sys.exit(compare(job, a.out, steps=a.steps))
     if not a.render_only and not os.environ.get("CUDA_VISIBLE_DEVICES"):
         sys.exit("refusing to run: set CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=0)")
     sys.exit(run(job, steps=a.steps, render_only=a.render_only))

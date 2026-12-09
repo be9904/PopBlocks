@@ -270,6 +270,27 @@ def run_jsonl(cmd, env, cwd, log_path, on_record):
         return p.wait()
 
 
+def last_error(log_path, since=0):
+    """The last 'SomethingError: ...' line a script wrote to the log after byte offset 'since' (its traceback's end)."""
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            f.seek(since)
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if re.match(r"^[\w.]*(Error|Exception|Interrupt)\b.*", line.strip()):
+            return line.strip()[:400]
+    return None
+
+
+def log_size(log_path):
+    try:
+        return os.path.getsize(log_path)
+    except OSError:
+        return 0
+
+
 def gpu_env(ctx):
     if not ctx.gpu:
         raise GenError("photoreal / layout need a GPU: start genserver with --gpu 0 on the GPU machine")
@@ -445,7 +466,7 @@ def layout_sig(req):
 
 
 def obj_key(mode, concept, req, t):
-    extra = [layout_sig(req), req["rows"], req["cols"]] if mode == "layout" else []
+    extra = [layout_sig(req), req["rows"], req["cols"], req.get("layout_marker") or "flat"] if mode == "layout" else []
     return key_of("obj", 1, mode, concept, t["id"], t.get("role") or "", t.get("prompt") or "",
                   req["cell_size"], req["max_height"], req.get("model") or "", req.get("seed", 0), *extra)
 
@@ -754,11 +775,14 @@ def run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path):
         else:
             job.update_obj(t["id"], status="error", error="TRELLIS: " + str(rec.get("error")))
 
+    start = log_size(log_path)
     run_jsonl([ctx.trellis_python, ctx.trellis_script, "--jobs", path], env,
               os.path.dirname(ctx.trellis_script), log_path, on_trellis)
+    crash = None
     for i, (t, _) in enumerate(drawn):
         if i not in seen:
-            job.update_obj(t["id"], status="error", error=f"TRELLIS gave no result (see logs/{job.id}.log)")
+            crash = crash or last_error(log_path, start) or f"see logs/{job.id}.log"
+            job.update_obj(t["id"], status="error", error="TRELLIS stopped: " + crash)
 
 
 # ---------------------------------------------------------------------------- layout mode
@@ -774,7 +798,7 @@ def run_layout(ctx, job, concept, plan, todo):
     prefix = req.get("request_id") or job.id     # pictures: <out>/runs/<run>/<message id>_layout.png, ..._scene.png ...
     spec = {"prompt": concept, "scene_description": plan.get("scene_description", ""), "seed": seed,
             "rows": req["rows"], "cols": req["cols"], "cell": req["cell_size"], "max_height": req["max_height"],
-            "out_dir": out_dir, "prefix": prefix,
+            "out_dir": out_dir, "prefix": prefix, "marker": req.get("layout_marker") or "flat",
             "blocks": [{"row": b["row"], "col": b["col"], "id": b["id"]} for b in req["blocks"]],
             "types": []}
     for t, k in todo:
@@ -794,6 +818,7 @@ def run_layout(ctx, job, concept, plan, todo):
     by_id = {t["id"]: (t, k) for t, k in todo}
     prompts = {}
     drawn = []
+    failure = {"error": None}
 
     def on_rec(rec):
         step = rec.get("step")
@@ -815,7 +840,8 @@ def run_layout(ctx, job, concept, plan, todo):
                 for t, _ in todo:
                     job.update_obj(t["id"], stage="object image")
             else:
-                job.note("FLUX scene failed: " + str(rec.get("error")))
+                failure["error"] = "FLUX scene photo failed: " + str(rec.get("error"))
+                job.note(failure["error"])
         elif step == "object" and rec.get("id") in by_id:
             t, k = by_id[rec["id"]]
             if rec.get("ok"):
@@ -828,8 +854,13 @@ def run_layout(ctx, job, concept, plan, todo):
                 job.update_obj(t["id"], status="error", error="FLUX object picture: " + str(rec.get("error")))
 
     job.set_message("drawing the board layout")
-    run_jsonl([ctx.trellis_python, script, "--job", path], env, os.path.dirname(script), log_path, on_rec)
+    start = log_size(log_path)
+    code = run_jsonl([ctx.trellis_python, script, "--job", path], env, os.path.dirname(script), log_path, on_rec)
+    if not failure["error"] and code:
+        crash = last_error(log_path, start)
+        failure["error"] = "layout_scene.py stopped: " + (crash or f"exit code {code}, see logs/{job.id}.log")
+        job.note(failure["error"])
     for t, k in todo:
         if (t, k) not in drawn and job.obj(t["id"])["status"] != "error":
-            job.update_obj(t["id"], status="error", error=f"no object picture (see logs/{job.id}.log)")
+            job.update_obj(t["id"], status="error", error=failure["error"] or f"no object picture (see logs/{job.id}.log)")
     run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path)
