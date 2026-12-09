@@ -77,18 +77,17 @@ DEFAULT_MARKER = "flat"
 
 SCENE_PROMPT = (
     "Turn this simple colour-coded 3D layout into a photorealistic interior photograph of {concept}. {description} "
-    "Keep exactly the same camera angle, the same floor area and the same two walls. The two beige walls are the "
-    "walls of the room: give them a wall finish and colour that suit the style. {markers} Every object must look "
-    "like the real thing, with realistic materials, textures, details and lighting that suit the style. The gray "
-    "board becomes a real floor that suits the style. {leftover} No people, no text.")
-MARKER_TEXT = {
-    "flat": ("The flat coloured squares on the floor are only position markers, not objects. Remove every coloured "
-             "square and, where each square was, put one real piece of furniture or object standing directly on the "
-             "floor, in its natural real-world size and shape: {legend}.",
+    "Keep exactly the same camera angle, the same floor area and the same two walls (the left wall and the back wall). "
+    "Give the walls a finish and colour that suit the style, and make the gray board a real floor that suits the style. "
+    "Each coloured {noun} marks the spot of one piece of furniture or object. {replace} "
+    "The arrangement of the room, seen from the entrance: {arrangement}. "
+    "Every object must look like the real thing, in its natural real-world size and shape, with realistic materials, "
+    "textures, details and lighting that suit the style. {leftover} No people, no text.")
+MARKER_TEXT = {   # (how to replace, what must not be left)
+    "flat": ("Replace every coloured square with its object, standing directly on the floor exactly where the square is.",
              "No coloured squares, rugs, mats, cubes, plinths or pedestals left."),
-    "cube": ("The coloured cubes are only position markers, not furniture. Remove every coloured cube completely and, "
-             "in the place of each cube, put one real piece of furniture or object standing directly on the floor "
-             "(nothing stands on top of a cube), in its natural real-world size and shape: {legend}.",
+    "cube": ("Replace every coloured cube with its object, standing directly on the floor exactly where the cube is; "
+             "the cube itself disappears and nothing stands on top of it.",
              "No coloured cubes, blocks, plinths, pedestals or display stands left."),
 }
 
@@ -100,10 +99,11 @@ def marker_of(job):
 
 def scene_prompt(job, boxes, types):
     m = marker_of(job)
-    markers, leftover = MARKER_TEXT[m]
+    replace, leftover = MARKER_TEXT[m]
     text = SCENE_PROMPT.format(concept=job.get("prompt", ""), description=job.get("scene_description", ""),
-                               markers=markers.format(legend=legend_text(boxes, types, MARKERS[m]["noun"])),
-                               leftover=leftover)
+                               noun=MARKERS[m]["noun"], replace=replace, leftover=leftover,
+                               arrangement=arrangement_text(boxes, types, MARKERS[m]["noun"],
+                                                            int(job["rows"]), int(job["cols"])))
     return " ".join(text.split())
 OBJECT_PROMPT = (
     "Product photo of the {label} in the centre of the reference photo: the same object with the same shape, "
@@ -350,20 +350,34 @@ def crop_rect(bbox, W, H, pad=0.15, min_size=192):
     return [int(left), int(top), int(left + side), int(top + side)]
 
 
-def legend_text(boxes, types, noun="square"):
-    """'each red square marks a counter (about 1.0 m tall); the green square marks a plant (about 1.3 m tall)'"""
+def place_words(row, col, rows, cols):
+    """Where a cell is, seen from the entrance (row 0 = R1, nearest; col 0 = C1, left, by the left wall;
+    the last row is by the back wall): 'at the front, left of centre', 'in the middle, right', 'in the back left corner'"""
+    depth = ["at the front", "in the middle", "at the back"][min(2, int(3 * (row + 0.5) / rows))]
+    f = (col + 0.5) / cols
+    side = "left" if f < 0.3 else "left of centre" if f < 0.5 else "right of centre" if f < 0.7 else "right"
+    if row == rows - 1 and col == 0:
+        return "in the back left corner, against the left wall and the back wall"
+    text = f"{depth}, {side}"
+    if col == 0:
+        text += ", against the left wall"
+    if row == rows - 1:
+        text += ", against the back wall"
+    return text
+
+
+def arrangement_text(boxes, types, noun, rows, cols):
+    """'the red square at the front, left, against the left wall becomes a counter (about 1.0 m tall); ...'
+    One entry per block, from the back of the room to the front, left to right."""
     labels = {t["id"]: (t.get("label") or t["id"]) for t in types}
     heights = {t["id"]: t.get("height_m") for t in types}
-    seen = {}
-    for b in boxes:
-        seen.setdefault(b["id"], b["colour"])
     parts = []
-    for tid, colour in seen.items():
-        n = sum(1 for b in boxes if b["id"] == tid)
-        size = f" (about {float(heights[tid]):.1f} m tall)" if heights.get(tid) else ""
-        label = labels.get(tid, tid)
-        what = f"{'an' if label[:1].lower() in 'aeiou' else 'a'} {label}{size}"
-        parts.append(f"each {colour} {noun} marks {what}" if n > 1 else f"the {colour} {noun} marks {what}")
+    for b in sorted(boxes, key=lambda q: (-int(q["row"]), int(q["col"]))):
+        label = labels.get(b["id"], b["id"])
+        size = f" (about {float(heights[b['id']]):.1f} m tall)" if heights.get(b["id"]) else ""
+        article = "an" if label[:1].lower() in "aeiou" else "a"
+        parts.append(f"the {b['colour']} {noun} {place_words(int(b['row']), int(b['col']), rows, cols)} "
+                     f"becomes {article} {label}{size}")
     return "; ".join(parts) if parts else f"there are no {noun}s, so keep the floor free"
 
 
