@@ -310,45 +310,80 @@ def _place(src, dst):
 
 
 def finish(ctx, job, tid, **meta):
-    """An object's 3D file is ready. It is sent to Unity by deliver_all once every object of the request is done."""
+    """
+    An object's 3D file is ready. Without FBX conversion it is saved in the run folder and sent to Unity right away,
+    so Unity shows each object as soon as it is made. With FBX conversion it waits for deliver_all (all objects of
+    the request are converted in one Blender run).
+    """
+    if not ctx.fbx:
+        _save_in_run(ctx, job, tid, meta)
+        _send_plain(ctx, job, tid, meta)
+        job.__dict__.setdefault("sent", set()).add(tid)
+        return
     job.__dict__.setdefault("pending", {})[tid] = meta
-    job.update_obj(tid, status="running", stage="fbx" if ctx.fbx else "saving",
+    job.update_obj(tid, status="running", stage="fbx",
                    **{k: v for k, v in meta.items() if k in ("label", "prompt", "image_prompt", "height_m", "cached", "seconds")})
+
+
+def _cached_file(ctx, meta, kind):
+    name = (meta.get("files") or {}).get(kind)
+    return os.path.join(ctx.files_dir, name) if name and os.path.isfile(os.path.join(ctx.files_dir, name)) else None
+
+
+def _save_in_run(ctx, job, tid, meta):
+    """The 3D files (and the object picture, if any) into the run folder as <message id>_<type>.glb / .json / ..."""
+    rid = job.req.get("request_id") or job.id
+    folder = run_dir(ctx, job)
+    for kind, tail in (("glb", f"_{tid}.glb"), ("json", f"_{tid}.json"), ("png", f"_object_{tid}.png")):
+        src = _cached_file(ctx, meta, kind)
+        dst = os.path.join(folder, rid + tail)
+        if src and not os.path.exists(dst):
+            try:
+                _place(src, dst)
+            except OSError as e:
+                job.note(f"could not save {dst}: {e}")
+
+
+def _send_plain(ctx, job, tid, meta):
+    """Marks the object done with its .glb / .json, served as /files/<message id>_<type>.<ext>."""
+    rid = job.req.get("request_id") or job.id
+    info = {k: v for k, v in meta.items() if k not in ("files", "status", "stage")}
+    out = {}
+    for kind in ("glb", "json"):
+        src = _cached_file(ctx, meta, kind)
+        if src:
+            name = f"{rid}_{tid}{os.path.splitext(src)[1]}"
+            try:
+                _place(src, os.path.join(ctx.files_dir, name))
+                out[kind] = name
+            except OSError:
+                out[kind] = os.path.basename(src)
+    job.update_obj(tid, **dict(info, status="done", stage=None, files=out))
 
 
 def deliver_all(ctx, job):
     """
-    After all 3D files of the request are saved: copy them into the run folder as <message id>_<type>.glb / .json,
-    turn every .glb into .fbx with Blender (one run for all) or assimp, and send Unity only the .fbx files
-    (as /files/<message id>_<type>.fbx). Without Blender, or if a conversion fails, the .glb / .json is sent.
+    After all objects of the request are made. With FBX conversion: copy the 3D files into the run folder, turn every
+    .glb into .fbx with Blender (one run for all) or assimp, and send Unity only the .fbx files (as
+    /files/<message id>_<type>.fbx); if a conversion fails, the .glb / .json is sent. Always: write the run folder's
+    <message id>_info.json with what was sent.
     """
     pend = job.__dict__.get("pending") or {}
-    if not pend:
+    sent = job.__dict__.get("sent") or set()
+    if not pend and not sent:
         return
     rid = job.req.get("request_id") or job.id
     folder = run_dir(ctx, job)
     log_path = os.path.join(ctx.logs_dir, job.id + ".log")
 
-    def cached(meta, kind):
-        name = (meta.get("files") or {}).get(kind)
-        return os.path.join(ctx.files_dir, name) if name and os.path.isfile(os.path.join(ctx.files_dir, name)) else None
-
-    # 1) the 3D files (and the object picture, if any) into the run folder
     for tid, meta in pend.items():
-        for kind, tail in (("glb", f"_{tid}.glb"), ("json", f"_{tid}.json"), ("png", f"_object_{tid}.png")):
-            src = cached(meta, kind)
-            dst = os.path.join(folder, rid + tail)
-            if src and not os.path.exists(dst):
-                try:
-                    _place(src, dst)
-                except OSError as e:
-                    job.note(f"could not save {dst}: {e}")
+        _save_in_run(ctx, job, tid, meta)
 
-    # 2) .glb -> .fbx (kept next to the cached .glb, so the same object is not converted twice)
+    # .glb -> .fbx (kept next to the cached .glb, so the same object is not converted twice)
     todo = []
     if ctx.fbx:
         for tid, meta in pend.items():
-            glb = cached(meta, "glb")
+            glb = _cached_file(ctx, meta, "glb")
             if glb and not os.path.isfile(os.path.splitext(glb)[0] + ".fbx"):
                 todo.append({"in": glb, "out": os.path.splitext(glb)[0] + ".fbx"})
     if todo:
@@ -377,39 +412,28 @@ def deliver_all(ctx, job):
                     job.note(f"FBX conversion failed for {os.path.basename(todo[rec['index']]['in'])}: {rec.get('error')}")
             run_jsonl(cmd, os.environ.copy(), os.path.dirname(ctx.fbx_script), log_path, on_rec)
 
-    # 3) send: .fbx when there is one, else what we have
+    # send: .fbx when there is one, else what we have
     for tid, meta in pend.items():
-        glb = cached(meta, "glb")
+        glb = _cached_file(ctx, meta, "glb")
         fbx = os.path.splitext(glb)[0] + ".fbx" if glb else None
-        info = {k: v for k, v in meta.items() if k not in ("files", "status", "stage")}
-        if ctx.fbx and fbx and os.path.isfile(fbx):
+        if fbx and os.path.isfile(fbx):
             name = f"{rid}_{tid}.fbx"
             try:
                 _place(fbx, os.path.join(folder, name))
                 _place(fbx, os.path.join(ctx.files_dir, name))
+                info = {k: v for k, v in meta.items() if k not in ("files", "status", "stage")}
                 job.update_obj(tid, **dict(info, status="done", stage=None, kind="fbx", files={"fbx": name}))
                 continue
             except OSError as e:
                 job.note(f"could not place {name}: {e}")
-        if ctx.fbx:
-            job.note(f"{tid}: no .fbx, sending the .glb / .json instead")
-        out = {}
-        for kind in ("glb", "json"):
-            src = cached(meta, kind)
-            if src:
-                name = f"{rid}_{tid}{os.path.splitext(src)[1]}"
-                try:
-                    _place(src, os.path.join(ctx.files_dir, name))
-                    out[kind] = name
-                except OSError:
-                    out[kind] = os.path.basename(src)
-        job.update_obj(tid, **dict(info, status="done", stage=None, files=out))
+        job.note(f"{tid}: no .fbx, sending the .glb / .json instead")
+        _send_plain(ctx, job, tid, meta)
 
     # a small record of this message in the run folder (layout mode writes a fuller one itself)
     info_path = os.path.join(folder, rid + "_info.json")
     rec = ctx.load_json(info_path) or {"message_id": rid, "prompt": job.req["prompt"], "mode": job.req["mode"],
                                        "blocks": job.req["blocks"]}
-    rec["delivered"] = {tid: job.obj(tid).get("files") for tid in pend}
+    rec["delivered"] = {tid: job.obj(tid).get("files") for tid in list(pend) + sorted(sent)}
     ctx.save_json(info_path, rec)
     job.set_message(f"saved in out/runs/{os.path.basename(folder)}/")
 
@@ -615,11 +639,16 @@ def run_photoreal(ctx, job, concept, plan, todo):
         ctx.save_json(path, jobs)
         result = {}
 
+        t0 = time.time()
+
         def on_rec(rec):
             result[rec["index"]] = bool(rec.get("ok"))
+            if rec.get("load_s"):
+                job.note(f"timing: FLUX {label}: process start + model load {time.time() - t0:.0f} s (load {rec['load_s']} s)")
             if not rec.get("ok"):
                 job.note(f"FLUX {label} {rec['index']}: {rec.get('error')}")
         run_jsonl([ctx.trellis_python, ctx.flux_script, "--jobs", path], env, flux_dir, log_path, on_rec)
+        job.note(f"timing: FLUX {label}: {len(jobs)} image(s) in {time.time() - t0:.0f} s")
         return result
 
     # 1) photo of the whole space
@@ -705,9 +734,16 @@ def run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path):
     job.set_message(f"TRELLIS: {len(drawn)} mesh(es)")
     seen = set()
 
+    t0 = time.time()
+
     def on_trellis(rec):
         t, k = drawn[rec["index"]]
         seen.add(rec["index"])
+        if rec.get("load_s"):
+            job.note(f"timing: TRELLIS process start + model load {time.time() - t0 - (rec.get('gen_s') or 0) - (rec.get('export_s') or 0):.0f} s "
+                     f"(load {rec['load_s']} s)")
+        if rec.get("ok"):
+            job.note(f"timing: TRELLIS {t['id']}: {rec.get('gen_s')} s 3D + {rec.get('export_s')} s texture bake / export")
         if rec.get("ok"):
             item = plan["objects"][t["id"]]
             meta = {"kind": "glb", "label": item.get("label", ""), "prompt": item.get("prompt", ""),
@@ -769,6 +805,7 @@ def run_layout(ctx, job, concept, plan, todo):
         elif step == "scene":
             if rec.get("ok"):
                 job.note("scene photo saved: " + rec["out"])
+                job.note(f"timing: layout FLUX model load {rec.get('load_s')} s, scene photo {rec.get('gen_s')} s")
                 job.note("scene prompt: " + rec.get("prompt", ""))
                 if rec.get("env"):
                     job.set_env(rec["env"])

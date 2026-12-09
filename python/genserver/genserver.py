@@ -303,7 +303,8 @@ class Server:
                 job.status = "error" if failed and len(failed) == len(job.objects) else "done"
                 if job.status == "error":
                     job.error = failed[0]["error"]
-                job.set_message("finished" if job.status == "done" else "failed")
+                took = f" in {time.time() - job.started:.0f} s"
+                job.set_message(("finished" if job.status == "done" else "failed") + took)
             except Exception as e:
                 traceback.print_exc()
                 job.status, job.error = "error", f"{type(e).__name__}: {e}"

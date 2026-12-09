@@ -379,7 +379,8 @@ def run(job, steps=4, render_only=False):
 
     t0 = time.time()
     pipe = Flux2KleinPipeline.from_pretrained("black-forest-labs/FLUX.2-klein-4B", torch_dtype=torch.bfloat16).to("cuda")
-    print(f"FLUX loaded in {time.time() - t0:.1f} s", file=sys.stderr)
+    load_s = round(time.time() - t0, 1)
+    print(f"FLUX loaded in {load_s} s", file=sys.stderr)
 
     def draw(prompt, image, w, h, s):
         g = torch.Generator("cuda").manual_seed(s)
@@ -400,7 +401,8 @@ def run(job, steps=4, render_only=False):
         env = measure_colours(scene, samples)     # floor and wall colours for Unity's room
         info["env"] = env
         write_info()
-        emit({"step": "scene", "ok": True, "out": sp, "prompt": prompt, "gen_s": round(time.time() - t, 2), "env": env})
+        emit({"step": "scene", "ok": True, "out": sp, "prompt": prompt, "gen_s": round(time.time() - t, 2), "env": env,
+              "load_s": load_s})
     except Exception as e:  # without a scene there is nothing to cut objects from
         emit({"step": "scene", "ok": False, "error": f"{type(e).__name__}: {e}"})
         return 1

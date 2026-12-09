@@ -67,6 +67,12 @@ def main():
     os.environ.setdefault("ATTN_BACKEND", "sdpa")
     os.environ.setdefault("SPARSE_ATTN_BACKEND", "sdpa")
     os.environ.setdefault("SPCONV_ALGO", "native")
+    # DINOv2 (the image encoder, loaded through torch.hub) calls xformers whenever xformers can be imported, in
+    # float32. xformers has no float32 kernel for RTX 50xx (compute capability 12.0): "No operator found for
+    # memory_efficient_attention_forward". This turns it off in DINOv2 (a Python that has xformers, e.g. a Docker image).
+    os.environ.setdefault("XFORMERS_DISABLED", "1")
+    print("attention: ATTN_BACKEND=%s SPARSE_ATTN_BACKEND=%s XFORMERS_DISABLED=%s" % (
+        os.environ["ATTN_BACKEND"], os.environ["SPARSE_ATTN_BACKEND"], os.environ["XFORMERS_DISABLED"]), file=sys.stderr)
     sys.path.insert(0, os.path.join(REPO, "extlib"))   # nvdiffrast + diff_gaussian_rasterization built for cu128
     sys.path.insert(0, REPO)
 
@@ -116,8 +122,17 @@ def main():
         else:
             pipe = TrellisImageTo3DPipeline.from_pretrained(IMAGE_MODEL)
         pipe.cuda()
+        no_xformers_in_dinov2()
         torch.cuda.synchronize()
         return pipe, time.perf_counter() - t0
+
+    def no_xformers_in_dinov2():
+        """Second guard: an older DINOv2 copy in the torch.hub cache ignores XFORMERS_DISABLED.
+        Its attention checks the module flag XFORMERS_AVAILABLE on every call, so clearing it is enough."""
+        for name, mod in list(sys.modules.items()):
+            if name.startswith("dinov2.layers") and getattr(mod, "XFORMERS_AVAILABLE", False):
+                mod.XFORMERS_AVAILABLE = False
+                print(f"xformers turned off in {name}", file=sys.stderr)
 
     def run_job(pipe, mode, job, seed):
         formats = ["mesh", "gaussian"]

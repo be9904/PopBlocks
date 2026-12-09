@@ -204,11 +204,17 @@ python to_unity.py concept ../blockstage/concepts/tea_house.json --dest ../../As
 | GLB objects fail with "install glTFast" | Install `com.unity.cloud.gltfast` (only needed when the server sends `.glb`: `--no-fbx` or no Blender) |
 | "only the Unity Editor can import" an `.fbx` | Built player: start genserver with `--no-fbx` |
 | Objects show plain colours, no texture | The server converted with assimp. Start it with `--no-fbx` (or use Blender) |
+| `TRELLIS: NotImplementedError: No operator found for memory_efficient_attention_forward ... (torch.float32) ... capability (12, 0) (too new)` | The Python has xformers (for example a Docker image), and DINOv2 (TRELLIS' image encoder) uses it in float32, which xformers cannot do on RTX 50xx. `run_trellis.py` now sets `XFORMERS_DISABLED=1` and turns xformers off in DINOv2 after loading. Pull and restart genserver |
+| A request takes minutes | Expected for photoreal / layout: see "Where the time goes" below. The server prints `timing:` notes per step and Unity shows `finished in N s` |
 | Server prints `FBX: off (no Blender found ...)` | Install bpy (section 4b) and pass `--blender` |
 | No `out/runs/` folder on the server | The server runs old code: pull, then stop and restart `genserver.py`. The startup lines print the full path of the runs folder |
 | GLB works in the Editor, empty in a Quest build | IL2CPP stripping. Add `Assets/link.xml`: `<linker><assembly fullname="glTFast" preserve="all"/></linker>` |
 | Same objects every time | Cache: same prompt + type + size gives the stored result. Send `no_cache: true` or delete `python/genserver/out/` |
 | Logs | Server console. FLUX/TRELLIS output goes to `python/genserver/out/logs/<job>.log` |
+
+### Where the time goes (GPU modes)
+
+Measured in the blockstage benchmark (RTX 5090, models already on disk): FLUX.2 klein loads in about 4 s and draws an image in about 1 s (2 s for a 1280x768 scene); TRELLIS loads in about 20 s and needs 14 to 38 s per object (4 to 6 s for the 3D, 10 to 23 s for the mesh simplification and texture baking). So 8 block types take about 2 to 5 minutes of TRELLIS alone. On top of that, each step starts a new Python process (imports, model load), photoreal mode runs FLUX two or three times and asks Claude up to three times (when a key is set), and the very first request on a new machine or container downloads the model weights. Objects are sent to Unity one by one as soon as each is ready (unless FBX conversion is on, which waits for all of them). The server's `timing:` notes show the real numbers per step.
 
 ## 10. Tested and not tested
 
