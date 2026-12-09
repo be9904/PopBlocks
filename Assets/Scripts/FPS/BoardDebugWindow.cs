@@ -1,7 +1,7 @@
 // BoardDebugWindow.cs
 // Board signal debug panel for the desktop scene, pinned to the top-right corner of the Game view.
 // L on the keyboard (or Options on a DualSense) turns debug mode on and off (DebugMode): this panel, the floor grid
-// and cell labels, and the test modes in the prompt bar. Every toggle is logged to the Console
+// and cell labels, the status panel (top left) and the server address in the prompt bar. Every toggle is logged to the Console
 // ([Debug] debug mode on / off), so you can tell whether the key reaches Unity.
 // It answers "is the board's signal arriving?" and shows what the board reports:
 //
@@ -50,7 +50,7 @@ public class BoardDebugWindow : MonoBehaviour
     [Tooltip("Empty = the BlockBoardReceiver on this GameObject, then the first one in the scene")]
     public BlockBoardReceiver receiver;
 
-    [Tooltip("Debug mode on when Play starts: this window, the floor grid and labels, the test modes in the prompt bar. " +
+    [Tooltip("Debug mode on when Play starts: this window, the status panel, the floor grid and labels, the server address in the prompt bar. " +
              "L (or Options on a DualSense) toggles it during Play")]
     public bool show = false;
 

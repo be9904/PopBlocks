@@ -15,7 +15,9 @@
 //              front wall
 //
 // Floor and walls take the colours of the generated scene (GenerationClient.SceneColorsChanged: in layout mode
-// measured in the FLUX photo of the space, otherwise from the plan); Clear objects brings back their own colours.
+// measured in the FLUX photo of the space, otherwise from the plan), blending over Color Fade Seconds. In Play mode
+// the floor is plain (no tiles) and gets a pastel version of the scene's floor colour. Clear objects brings back
+// their own colours.
 //
 // With a 1.5 m cell the board area is 6 m wide (C1..C4) and 9 m deep (R1..R6), so the default room is
 // about 7.6 m x 11.8 m with a 3 m ceiling: the size of a small pop-up store.
@@ -64,8 +66,18 @@ public class PopBlocksRoom : MonoBehaviour
     public bool usePromptColors = true;
     [Tooltip("Empty = the first GenerationClient in the scene")]
     public GenerationClient generation;
+    [Tooltip("Plain floor in Play mode: no tile texture, one soft pastel colour made from the scene's floor colour")]
+    public bool plainFloor = true;
+    [Tooltip("Plain floor colour before any prompt (and after Clear objects)")]
+    public Color plainFloorColor = new Color(0.90f, 0.87f, 0.82f);
+    [Tooltip("How pastel the floor colour from the scene photo becomes: 0 = as measured, 1 = light and soft")]
+    [Range(0f, 1f)] public float floorPastel = 0.85f;
+    [Tooltip("How pastel the wall colour becomes (0 = as measured)")]
+    [Range(0f, 1f)] public float wallPastel = 0.35f;
+    [Tooltip("Seconds for the floor and wall colours to blend into new ones")]
+    public float colorFadeSeconds = 1.5f;
     [Tooltip("Average brightness of the floor texture (the generated tile is about 0.78). A style colour is divided by it, " +
-             "so a textured floor ends up about that colour. Used only when the floor material has a texture")]
+             "so a textured floor ends up about that colour. Used only when Plain Floor is off")]
     [Range(0.2f, 1f)] public float floorTextureBrightness = 0.78f;
 
     [Header("Player")]
@@ -134,6 +146,20 @@ public class PopBlocksRoom : MonoBehaviour
             nextHookTry = Time.unscaledTime + 1f;
             HookGeneration();
         }
+        FadeColors();
+    }
+
+    /// <summary>Inner space of the room in world space (floor to ceiling), e.g. for a reflection probe box.</summary>
+    public Bounds RoomBoundsWorld()
+    {
+        Rect f = FloorRectLocal;
+        float h = Mathf.Max(2f, ceilingHeight);
+        var b = new Bounds(Origin.TransformPoint(new Vector3(f.xMin, 0f, f.yMin)), Vector3.zero);
+        foreach (float x in new[] { f.xMin, f.xMax })
+            foreach (float z in new[] { f.yMin, f.yMax })
+                foreach (float y in new[] { 0f, h })
+                    b.Encapsulate(Origin.TransformPoint(new Vector3(x, y, z)));
+        return b;
     }
 
     void HookGeneration()
@@ -152,6 +178,18 @@ public class PopBlocksRoom : MonoBehaviour
     Color? floorStyle, wallStyle;
     readonly System.Collections.Generic.Dictionary<Renderer, Color> ownColors =
         new System.Collections.Generic.Dictionary<Renderer, Color>();
+    readonly System.Collections.Generic.Dictionary<Renderer, Color> targetColors =
+        new System.Collections.Generic.Dictionary<Renderer, Color>();
+
+    /// <summary>A softer, lighter version of a colour (amount 0 = unchanged, 1 = pastel).</summary>
+    public static Color Pastel(Color c, float amount)
+    {
+        float h, s, v;
+        Color.RGBToHSV(c, out h, out s, out v);
+        float ps = Mathf.Min(s, 0.32f) * 0.75f;          // at most a gentle tint
+        float pv = Mathf.Lerp(0.80f, 0.94f, v);          // light, but keeps dark / light apart a little
+        return Color.HSVToRGB(h, Mathf.Lerp(s, ps, amount), Mathf.Lerp(v, pv, amount));
+    }
 
     void OnSceneColors(Color? floor, Color? wall)
     {
@@ -160,9 +198,14 @@ public class PopBlocksRoom : MonoBehaviour
         ApplyStyleColors();
     }
 
-    /// <summary>Paints the floor and walls with the scene colours, or gives them back their own colours (Play mode only;
-    /// the material assets are not changed).</summary>
+    /// <summary>Sets the colours the floor and walls blend into: the scene colours (floor as a pastel), or their own
+    /// colours when there are none (Play mode only; the material assets are not changed).</summary>
     public void ApplyStyleColors()
+    {
+        ApplyStyleColors(false);
+    }
+
+    void ApplyStyleColors(bool immediate)
     {
         if (!Application.isPlaying) return;
         Transform root = transform.Find(RootName);
@@ -174,20 +217,47 @@ public class PopBlocksRoom : MonoBehaviour
             var r = part.GetComponent<Renderer>();
             if (r == null) continue;
             Material m = r.material;   // this renderer's own copy
-            Color own;
-            if (!ownColors.TryGetValue(r, out own)) { own = BaseColor(m); ownColors[r] = own; }
+            bool first = !ownColors.ContainsKey(r);
+            if (first)
+            {
+                if (isFloor && plainFloor)
+                {
+                    m.mainTexture = null;                                   // no tiles: one soft colour
+                    if (m.HasProperty("_BaseMap")) m.SetTexture("_BaseMap", null);
+                    ownColors[r] = plainFloorColor;
+                    SetBaseColor(m, plainFloorColor);
+                }
+                else ownColors[r] = BaseColor(m);
+            }
+            Color own = ownColors[r];
             Color? style = usePromptColors ? (isFloor ? floorStyle : wallStyle) : null;
             Color c = own;
             if (style.HasValue)
             {
-                c = style.Value;
+                c = Pastel(style.Value, isFloor ? floorPastel : wallPastel);
                 if (m.mainTexture != null && floorTextureBrightness > 0.05f)
                 {
                     float k = 1f / floorTextureBrightness;
                     c = new Color(Mathf.Clamp01(c.r * k), Mathf.Clamp01(c.g * k), Mathf.Clamp01(c.b * k), own.a);
                 }
             }
-            SetBaseColor(m, c);
+            c.a = own.a;
+            targetColors[r] = c;
+            if (immediate || first || colorFadeSeconds <= 0f) SetBaseColor(m, c);
+        }
+    }
+
+    void FadeColors()
+    {
+        if (targetColors.Count == 0) return;
+        float k = 1f - Mathf.Exp(-Time.unscaledDeltaTime * 4f / Mathf.Max(0.05f, colorFadeSeconds));
+        foreach (var kv in targetColors)
+        {
+            if (kv.Key == null) continue;
+            Material m = kv.Key.material;
+            Color now = BaseColor(m);
+            if (Mathf.Abs(now.r - kv.Value.r) + Mathf.Abs(now.g - kv.Value.g) + Mathf.Abs(now.b - kv.Value.b) < 0.002f) continue;
+            SetBaseColor(m, Color.Lerp(now, kv.Value, k));
         }
     }
 
@@ -244,7 +314,8 @@ public class PopBlocksRoom : MonoBehaviour
 
         builtKey = SizeKey();
         ownColors.Clear();
-        ApplyStyleColors();   // a rebuild during Play keeps the scene colours
+        targetColors.Clear();
+        ApplyStyleColors(true);   // a rebuild during Play keeps the scene colours
 #if UNITY_EDITOR
         if (!Application.isPlaying) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(gameObject.scene);
 #endif

@@ -78,6 +78,8 @@ public class FirstPersonController : MonoBehaviour
     public bool autoAddDualSenseSupport = true;
     [Tooltip("Add BlockRotator (Square / Circle turn the object you stand next to) when the scene has none")]
     public bool autoAddBlockRotator = true;
+    [Tooltip("Add FpsRendering (this scene's render pipeline, reflection probe updates, no Rendering Debugger) when the scene has none")]
+    public bool autoAddFpsRendering = true;
 
     /// <summary>False = the player ignores keyboard, mouse and gamepad (gravity still works). PromptBar sets it while typing.</summary>
     public bool InputEnabled { get; set; } = true;
@@ -120,6 +122,8 @@ public class FirstPersonController : MonoBehaviour
         spawnYaw = yaw;
         if (autoAddDualSenseSupport && FindFirstObjectByType<DualSenseSupport>() == null)
             gameObject.AddComponent<DualSenseSupport>();
+        if (autoAddFpsRendering && FindFirstObjectByType<FpsRendering>() == null)
+            gameObject.AddComponent<FpsRendering>();
         if (autoAddBlockRotator && FindFirstObjectByType<BlockRotator>() == null)
         {
             var rotator = gameObject.AddComponent<BlockRotator>();

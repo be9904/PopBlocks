@@ -15,10 +15,11 @@
 // layout mode (FLUX photo of the space from the board layout + TRELLIS on the GPU server) and a 2.8 m height limit.
 // Where the prompt goes: Generation Client > Server Url in the Inspector (the one place to set it).
 // With an SSH tunnel: http://127.0.0.1:<the tunnel's local port>, e.g. ssh -N -L 64123:<container IP>:8765 user@server.
-// The "server" field in the bar edits the same value during Play (Play-mode changes are not kept by Unity).
+// The "server" field in the bar (shown in debug mode, L) edits the same value during Play (Play-mode changes are not
+// kept by Unity). The mode buttons offer layout and mock; other modes can be set in GenerationClient > Mode.
 // Scene without these components: menu PopBlocks > Add Prompt Bar to Open Scene, then save the scene.
-// Objects arrive as .fbx (saved in Assets/Generated/Runs/<prompt + layout>/, Editor only). Only when the server sends
-// .glb instead (genserver --no-fbx, or no Blender on the server) is glTFast (com.unity.cloud.gltfast) needed.
+// Objects arrive as .glb (with genserver --no-fbx; glTFast imports them, saved in Assets/Generated/Runs/<prompt + layout>/)
+// or as .fbx when the server converts them (Editor only).
 //
 // While the bar is open IsTyping is true; the player, the L / F1 keys and other shortcuts ignore the keyboard.
 // The Console shows each step: GenerationClient prints what is sent and what the server answers
@@ -53,14 +54,9 @@ public class PromptBar : MonoBehaviour
 
     const string FieldName = "PopBlocksPromptField";
     const string ServerFieldName = "PopBlocksServerField";
-    // Modes in the toolbar; the test modes only in debug mode (L)
-    static readonly GenerationClient.Mode[] MainModes =
-        { GenerationClient.Mode.layout, GenerationClient.Mode.photoreal, GenerationClient.Mode.claude };
-    static readonly GenerationClient.Mode[] AllModes =
-        { GenerationClient.Mode.layout, GenerationClient.Mode.photoreal, GenerationClient.Mode.claude,
-          GenerationClient.Mode.mock, GenerationClient.Mode.mock_glb };
-    static readonly string[] MainModeNames = { "layout", "photoreal", "claude" };
-    static readonly string[] AllModeNames = { "layout", "photoreal", "claude", "mock", "mock_glb" };
+    // Modes in the toolbar (the other modes still work from GenerationClient > Mode in the Inspector)
+    static readonly GenerationClient.Mode[] Modes = { GenerationClient.Mode.layout, GenerationClient.Mode.mock };
+    static readonly string[] ModeNames = { "layout", "mock" };
 
     bool open;
     bool focusPending;
@@ -281,17 +277,18 @@ public class PromptBar : MonoBehaviour
         GUILayout.BeginHorizontal();
         if (client != null)
         {
-            var modes = DebugMode.On ? AllModes : MainModes;
-            string[] names = DebugMode.On ? AllModeNames : MainModeNames;
-            int selected = System.Array.IndexOf(modes, client.mode);   // -1: a test mode while debug mode is off
-            int picked = GUILayout.Toolbar(selected, names, GUILayout.Width(80f * names.Length));
-            if (picked >= 0 && picked != selected) client.mode = modes[picked];
+            int selected = System.Array.IndexOf(Modes, client.mode);   // -1: another mode, set in the Inspector
+            int picked = GUILayout.Toolbar(selected, ModeNames, GUILayout.Width(80f * ModeNames.Length));
+            if (picked >= 0 && picked != selected) client.mode = Modes[picked];
             if (selected < 0) GUILayout.Label("mode: " + client.mode, small, GUILayout.Width(110f));
             if (GUILayout.Button("Clear objects", GUILayout.Width(100f))) client.ClearGenerated();
-            GUILayout.Space(10f);
-            GUILayout.Label("server", small, GUILayout.Width(42f));
-            GUI.SetNextControlName(ServerFieldName);
-            client.serverUrl = GUILayout.TextField(client.serverUrl ?? "", 200, smallField, GUILayout.MinWidth(200f));
+            if (DebugMode.On)   // the server address only in debug mode (L)
+            {
+                GUILayout.Space(10f);
+                GUILayout.Label("server", small, GUILayout.Width(42f));
+                GUI.SetNextControlName(ServerFieldName);
+                client.serverUrl = GUILayout.TextField(client.serverUrl ?? "", 200, smallField, GUILayout.MinWidth(200f));
+            }
         }
         else GUILayout.Label("<color=#FF8080>No GenerationClient in the scene</color>", small);
         GUILayout.EndHorizontal();

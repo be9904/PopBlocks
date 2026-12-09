@@ -3,7 +3,8 @@
 // on and off (BoardDebugWindow listens for the key). On shows:
 //  - the board debug window (top right),
 //  - the floor visuals of the board area: outline, cell grid and cell labels R1C1 ... (BlockBoardArea),
-//  - the test modes mock and mock_glb in the prompt bar.
+//  - the status panel at the top left (BoardStatusHud: board connection, events, controls),
+//  - the server address field in the prompt bar.
 // Off when Play starts, unless BoardDebugWindow > Show is on. Every change is logged ([Debug] debug mode on / off).
 
 using System;
@@ -29,7 +30,7 @@ public static class DebugMode
         foreach (BlockBoardArea area in FindAreas()) area.SetVisualsVisible(on);
         if (Changed != null) Changed(on);
         Debug.Log("[Debug] debug mode " + (on ? "on" : "off") + (string.IsNullOrEmpty(source) ? "" : " (" + source + ")") +
-                  ": board debug window, floor grid and labels, test modes in the prompt bar");
+                  ": board debug window, status panel, floor grid and labels, server address in the prompt bar");
     }
 
     public static void Toggle(string source)

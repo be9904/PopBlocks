@@ -1,10 +1,10 @@
 // BoardStatusHud.cs
 // Small panel at the top-left of the Game view for the desktop scene: is the board connected,
-// the last few block events, and the controls. F1 hides or shows it.
+// the last few block events, and the controls. It shows only in debug mode (L, see DebugMode); F1 hides or shows it there.
 // The Console log itself comes from BlockBoardReceiver (Log Events, Log Raw Messages).
 // If no board message arrives within hintAfterSeconds, a checklist is printed to the Console once.
 // L turns debug mode on and off: the detailed BoardDebugWindow (added by itself when the scene has none:
-// autoAddDebugWindow), the floor grid and labels, and the test modes in the prompt bar (see DebugMode).
+// autoAddDebugWindow), this panel, the floor grid and labels, and the server address in the prompt bar (see DebugMode).
 
 using System.Collections.Generic;
 using System.Text;
@@ -139,7 +139,7 @@ public class BoardStatusHud : MonoBehaviour
 
     void OnGUI()
     {
-        if (!show) return;
+        if (!show || !DebugMode.On) return;   // only in debug mode (L); F1 hides it there too
         if (style == null)
         {
             style = new GUIStyle(GUI.skin.box);
@@ -161,7 +161,7 @@ public class BoardStatusHud : MonoBehaviour
         if (receiver != null) sb.Append("\nBlocks on the board: ").Append(receiver.GetAllBlocks().Count);
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (board window, floor grid, test modes)");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;
