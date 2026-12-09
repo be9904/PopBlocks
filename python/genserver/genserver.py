@@ -321,7 +321,7 @@ class Server:
             gpu_ok, gpu_why = True, f"GPU {self.gpu}{name}, {self.trellis_python}, {os.path.basename(self.trellis_script)}"
         return {"photoreal": {"ok": gpu_ok, "info": gpu_why + ("" if ok else "; prompts from templates (no Claude)")},
                 "layout": {"ok": gpu_ok, "info": "scene photo from the board layout; " + gpu_why +
-                           ("" if ok else "; labels from the block roles (no Claude)")},
+                           ("" if ok else ("; object list from a template list (no Claude)" if self.a.plan == "list" else "; labels from the block roles (no Claude)"))},
                 "claude": {"ok": ok, "info": why},
                 "mock": {"ok": True, "info": "fake shape programs, no AI"},
                 "mock_glb": {"ok": True, "info": "fake GLB files, no AI"}}
@@ -331,6 +331,7 @@ class Server:
         req = normalise_request(body, self.a)
         if req["mode"] == "layout":   # how blocks are drawn for FLUX: flat squares (default) or cubes
             req["layout_marker"] = str(body.get("layout_marker") or self.a.layout_marker)
+        req["plan_mode"] = self.a.plan   # list (object list from the prompt first) or roles (from the blocks' roles)
         types = derive_types(req)
         if not types:
             raise ValueError("nothing to generate: no block types in 'types' or 'blocks'")
@@ -526,6 +527,10 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 = reachable from other devices on the network")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where files, plans and logs go")
+    ap.add_argument("--plan", choices=["list", "roles"], default="list",
+                    help="list (default): Claude first lists as many objects as there are block types from the prompt "
+                         "alone, and each item goes on a block by where it stands; roles: one object per block type "
+                         "from its role hint (the older plan)")
     ap.add_argument("--layout-marker", choices=["flat", "cube"], default="flat",
                     help="layout mode: draw each block as a flat square on the floor (default) or as a cube")
     ap.add_argument("--runs-out", default=None, help="one folder per prompt + layout with pictures and 3D files (default: <out>/runs)")
@@ -596,6 +601,8 @@ def main():
         log(f"  mode {name:<13} {'OK ' if m['ok'] else 'off'}  {m['info']}")
     if a.mock:
         log("  --mock: every request is answered by the mock generator")
+    log("  objects: " + ("object list from the prompt first, one item per block type, placed by where the blocks stand"
+                         if a.plan == "list" else "one per block type from its role hint (--plan roles)"))
     log(f"  pictures and 3D files, one folder per prompt + layout: {srv.runs_dir}")
     if srv.fbx:
         log(f"  FBX: {srv.fbx[0]} {srv.fbx[1]}  (3D files go to Unity as .fbx)")

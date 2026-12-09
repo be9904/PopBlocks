@@ -72,24 +72,20 @@ def looks_like_person(*texts):
     return bool(PERSON_WORDS.search(NEGATED.sub(" ", text)))
 
 
-def object_instead_of_person(concept):
-    """(label, prompt, height) of the object that replaces a person or figure in this concept."""
-    c = (concept or "").lower()
-    if re.search(r"cloth|fashion|apparel|boutique|outfit|garment|wear|dress|옷|의류|패션", c):
-        return "clothing rack", f"a free-standing clothing rack with a few garments on hangers, in the style of {concept}", 1.5
-    if re.search(r"book|librar|read|책|서점|도서", c):
-        return "book display stand", f"a free-standing book display stand with a few books, in the style of {concept}", 1.3
-    return "display stand", f"a free-standing display stand showing a few products, in the style of {concept}", 1.2
-
-
 def drop_people(plan, concept, max_h, job=None):
-    """Turns every planned person or figure into an object (see object_instead_of_person)."""
-    for tid, o in (plan.get("objects") or {}).items():
-        if isinstance(o, dict) and looks_like_person(o.get("label"), o.get("prompt")):
-            label, prompt, h = object_instead_of_person(concept)
-            if job is not None:
-                job.note(f"{tid}: '{o.get('label')}' is a person or figure; objects only, so it becomes a {label}")
-            o.update(label=label, prompt=prompt, height_m=min(h, max_h))
+    """Turns every planned person or figure into a typical object of the concept that the plan does not have yet
+    (template_items: a clothing rack in a clothing store, a bookshelf in a book shop ...)."""
+    objs = plan.get("objects") or {}
+    for tid, o in objs.items():
+        if not isinstance(o, dict) or not looks_like_person(o.get("label"), o.get("prompt")):
+            continue
+        others = [x.get("label", "") for x in objs.values() if isinstance(x, dict) and x is not o]
+        new = (template_items(concept, 1, exclude=others) or template_items(concept, 1))[0]
+        if job is not None:
+            job.note(f"{tid}: '{o.get('label')}' is a person or figure; objects only, so it becomes a {new['label']}")
+        o.update(label=new["label"], prompt=new["prompt"], height_m=min(new["height_m"], max_h))
+        if "place" in o:
+            o["place"] = new["place"]
     return plan
 
 
@@ -135,7 +131,7 @@ def pseudo_block(req, t):
     """A blockstage-style block for one type, so gen.block_brief / gen.validated can be reused."""
     r, c = t["cells"][0] if t["cells"] else (0, 0)
     where = ", ".join(cell_name(*rc) for rc in t["cells"]) or "not on the board yet"
-    role = (t.get("role") or "").strip()
+    role = (t.get("role") or "").strip() if req.get("plan_mode") == "roles" else ""   # list plan: the item decides
     return {"id": t["id"], "type": "unit", "role": (role + "; " if role else "") + "placed on " + where,
             "bounds": [req["cell_size"], req["cell_size"], req["max_height"]],
             "pos": cell_pos(req, r, c), "yaw": 0}
@@ -219,6 +215,280 @@ def make_plan(ctx, job, concept, types, style):
         except (TypeError, ValueError):
             o["height_m"] = default_height(t.get("role"), job.req["max_height"])
     return plan
+
+
+# ---------------------------------------------------------------------------- step 1: object list first
+# (layout, photoreal, claude) The prompt alone decides WHAT the space contains: one call lists as many different
+# objects / pieces of furniture as there are block types to make, each with the place it belongs (a wall, the
+# corner, the middle, the entrance). Then each item is put on one block type by where that block stands
+# (assign_items), and the scene photo and the objects are made from that list. The blocks' role hints are not used
+# (start genserver with --plan roles for the older role-based plan).
+
+PLACES = ("back wall", "left wall", "corner", "middle", "entrance", "anywhere")
+WALL_PLACES = ("back wall", "left wall", "corner")
+
+# Without Claude: typical objects per kind of space, most important first: (label, height m, place)
+TEMPLATE_LISTS = [
+    (r"cloth|fashion|apparel|boutique|outfit|garment|wear|dress|shoe|옷|의류|패션|신발", [
+        ("clothing rack", 1.5, "back wall"), ("display table", 0.8, "middle"), ("checkout counter", 1.0, "entrance"),
+        ("full-length standing mirror", 1.8, "left wall"), ("shoe display shelf", 1.6, "back wall"),
+        ("fitting booth", 1.8, "corner"), ("accessory display case", 1.1, "middle"), ("bench", 0.5, "middle"),
+        ("hat stand", 1.6, "anywhere"), ("standing sign", 1.6, "entrance"), ("potted plant", 1.3, "corner"),
+        ("floor lamp", 1.6, "anywhere")]),
+    (r"book|librar|read|책|서점|도서", [
+        ("bookshelf", 1.8, "back wall"), ("reading armchair", 0.9, "middle"), ("book display table", 0.8, "middle"),
+        ("checkout counter", 1.0, "entrance"), ("floor lamp", 1.6, "corner"), ("magazine rack", 1.2, "left wall"),
+        ("side table", 0.6, "anywhere"), ("potted plant", 1.3, "corner"), ("bench", 0.5, "middle"),
+        ("standing sign", 1.6, "entrance"), ("tall bookshelf", 1.8, "left wall"), ("bean bag", 0.6, "anywhere")]),
+    (r"cafe|café|coffee|tea|bakery|dessert|카페|커피|베이커리|디저트", [
+        ("coffee counter", 1.0, "entrance"), ("cafe table", 0.75, "middle"), ("pastry display case", 1.1, "entrance"),
+        ("menu board stand", 1.6, "anywhere"), ("wall shelf unit", 1.8, "back wall"), ("armchair", 0.9, "middle"),
+        ("bar stool", 0.8, "anywhere"), ("potted plant", 1.3, "corner"), ("floor lamp", 1.6, "corner"),
+        ("bench", 0.5, "left wall"), ("side table", 0.6, "anywhere"), ("coat stand", 1.7, "anywhere")]),
+    (r"forest|garden|park|nature|camp|숲|정원|공원|캠핑", [
+        ("tree", 1.8, "anywhere"), ("large rock", 0.6, "anywhere"), ("bush", 0.9, "anywhere"), ("bench", 0.5, "middle"),
+        ("lamp post", 1.8, "entrance"), ("flower bed", 0.5, "anywhere"), ("tree stump", 0.5, "anywhere"),
+        ("small pond", 0.4, "middle"), ("signpost", 1.6, "entrance"), ("mushroom cluster", 0.5, "corner"),
+        ("fallen log", 0.5, "anywhere"), ("tall grass", 1.0, "corner")]),
+    (r"", [
+        ("display table", 0.8, "middle"), ("shelf unit", 1.8, "back wall"), ("counter", 1.0, "entrance"),
+        ("floor lamp", 1.6, "corner"), ("potted plant", 1.3, "corner"), ("display case", 1.1, "middle"),
+        ("bench", 0.5, "middle"), ("standing sign", 1.6, "entrance"), ("standing mirror", 1.8, "left wall"),
+        ("cabinet", 1.5, "left wall"), ("side table", 0.6, "anywhere"), ("pedestal display stand", 1.1, "anywhere")]),
+]
+
+
+def plan_key(concept, req):
+    """The plan of one prompt + board: the object list and which block type got which item."""
+    if (req.get("plan_mode") or "list") == "roles":
+        return key_of("plan", 1, concept, req.get("model") or "")
+    types = sorted(str(t.get("id") or "") for t in (req.get("types") or []))
+    return key_of("plan", 2, concept, req.get("model") or "", layout_sig(req), types, req["rows"], req["cols"])
+
+
+def list_prompt(concept, n, req, style):
+    keep = ""
+    if style:
+        labels = [o.get("label", "") for o in (style.get("objects") or {}).values()]
+        keep = (f"\nThe space already has: {', '.join(labels) or 'nothing'}. List {n} MORE objects that are not "
+                f"already there, in the same style: title \"{style.get('title', '')}\", palette "
+                f"{', '.join(style.get('palette', []))}. Return the same title, env, palette and scene_description.\n")
+    return f"""You plan a life-size pop-up space that a person builds by putting {n} block(s) on a small board.
+FIRST make the object list from the CONCEPT alone: exactly {n} different objects or pieces of furniture that this
+kind of space needs, the most important first. Each item is then put on one block, so each one stands on its own
+floor cell of {req['cell_size']} x {req['cell_size']} m, at most {req['max_height']} m tall, and is one whole,
+free-standing piece.
+
+CONCEPT: {concept}
+
+The room: the entrance is at the front, there is a wall on the left and a wall at the back (they meet in the back-left
+corner), and the right side is open.
+{keep}
+Rules:
+- Objects only, never people: no person, character, mannequin, dress form, statue or bust of a person, doll,
+  figurine or humanoid robot, not even as decoration or on display.
+- Every item is a different kind of object, typical for this space and its style.
+- Everything stands on the floor: no ceiling or hanging lights, nothing mounted on a wall, no flat rugs or mats.
+- "place" says where the item belongs: "back wall", "left wall", "corner" (back-left), "middle",
+  "entrance" (front, where people come in) or "anywhere".
+
+Output ONE JSON object and nothing else (no prose, no markdown fence):
+{{"title": "<2-4 word name of the concept, same language as CONCEPT>",
+  "env": {{"floor": "#rrggbb", "wall": "#rrggbb"}},
+  "palette": ["#rrggbb", "... 5-7 colours"],
+  "scene_description": "<2-3 sentences in English describing a photo of the whole space: floor, walls, materials, lighting, mood>",
+  "items": [{{"label": "<short name>", "prompt": "<one line in English: what it is, its main parts, real materials and colours>",
+             "height_m": <real height in metres, at most {req['max_height']}>, "place": "<one of the places>"}},
+            "... exactly {n} items"]}}"""
+
+
+def similar_label(a, b):
+    """'clothing rack' and 'neon clothing rack' are the same kind of object."""
+    a, b = (a or "").lower().strip(), (b or "").lower().strip()
+    return a == b or (len(a) > 3 and a in b) or (len(b) > 3 and b in a)
+
+
+def template_items(concept, n, exclude=()):
+    """Typical objects for the concept without Claude (see TEMPLATE_LISTS), none like those in exclude."""
+    c = (concept or "").lower()
+    pool = next(items for pattern, items in TEMPLATE_LISTS if re.search(pattern, c))
+    taken = [x for x in exclude if x]
+    out = []
+    for size in ("", "small ", "large "):
+        for label, h, place in pool:
+            name = size + label
+            if len(out) < n and not any(similar_label(name, x) if not size else name.lower() == x.lower() for x in taken):
+                taken.append(name)
+                out.append({"label": name, "prompt": f"a {name} in the style of {concept}", "height_m": h, "place": place})
+    return out
+
+
+def clean_items(raw, concept, n, max_h, exclude=()):
+    """Claude's items -> exactly n distinct, valid items (missing ones from the template list)."""
+    items, seen = [], {x.lower() for x in exclude}
+    for o in raw if isinstance(raw, list) else []:
+        if not isinstance(o, dict) or not str(o.get("label") or "").strip():
+            continue
+        if looks_like_person(o.get("label"), o.get("prompt")):   # objects only: filled from the template list
+            continue
+        label = str(o["label"]).strip()
+        if label.lower() in seen:
+            continue
+        seen.add(label.lower())
+        try:
+            h = max(0.05, min(float(o.get("height_m")), max_h))
+        except (TypeError, ValueError):
+            h = default_height(label, max_h)
+        place = str(o.get("place") or "anywhere").strip().lower()
+        items.append({"label": label, "prompt": str(o.get("prompt") or f"a {label} in the style of {concept}").strip(),
+                      "height_m": h, "place": place if place in PLACES else "anywhere"})
+        if len(items) == n:
+            break
+    if len(items) < n:
+        items += template_items(concept, n - len(items), exclude=list(seen))
+    return items
+
+
+def make_list(ctx, job, concept, n, style, use_cache):
+    """(scene fields, n items) for the concept: from Claude (cached per concept + count), else the template list."""
+    req = job.req
+    exclude = [o.get("label", "") for o in ((style or {}).get("objects") or {}).values()]
+    head = {"title": concept[:40], "env": mock_gen.env_colours(concept), "palette": mock_gen.palette(concept)[:6],
+            "scene_description": f"A pop-up store interior in the style of {concept}."}
+    claude_ok, why = ctx.client.available()
+    if not claude_ok:
+        job.note("Claude not set up (" + why + "): object list from the template, no photo-based art direction")
+        return head, template_items(concept, n, exclude)
+    lk = key_of("list", 1, concept, req.get("model") or "", n, sorted(exclude))
+    path = os.path.join(ctx.plans_dir, "list_" + lk + ".json")
+    got = ctx.load_json(path) if use_cache else None
+    if not got:
+        job.set_message(f"listing {n} object(s) for the concept with Claude")
+        try:
+            got = ctx.client.ask_json(list_prompt(concept, n, req, style), max_tokens=8000, model=req.get("model"))
+        except Exception as e:   # the scene still gets made, from the template list
+            job.note(f"object list from Claude failed ({type(e).__name__}: {e}); using the template list")
+            return head, template_items(concept, n, exclude)
+        ctx.save_json(path, got)
+    people = [o.get("label") for o in got.get("items") or [] if isinstance(o, dict) and looks_like_person(o.get("label"), o.get("prompt"))]
+    if people:
+        job.note("left out of the object list (objects only, no people): " + ", ".join(map(str, people)))
+    for f in ("title", "palette", "scene_description"):
+        if got.get(f):
+            head[f] = got[f]
+    env = got.get("env") if isinstance(got.get("env"), dict) else {}
+    head["env"] = {"floor": env.get("floor") or head["env"].get("floor"), "wall": env.get("wall") or head["env"].get("wall")}
+    return head, clean_items(got.get("items"), concept, n, req["max_height"], exclude)
+
+
+def block_place(req, cells):
+    """Where a block type stands: its first cell -> one of PLACES (the walls are behind C1 and R6)."""
+    if not cells:
+        return "middle"
+    r, c = cells[0]
+    left, back = c == 0, r == int(req["rows"]) - 1
+    if left and back:
+        return "corner"
+    if left:
+        return "left wall"
+    if back:
+        return "back wall"
+    return "entrance" if r == 0 else "middle"
+
+
+def place_score(want, at):
+    if want == at:
+        return 3.0
+    if want in WALL_PLACES and at in WALL_PLACES:
+        return 2.0
+    if want == "anywhere":
+        return 1.5
+    if {want, at} == {"middle", "entrance"}:
+        return 1.0
+    return 0.0
+
+
+def assign_items(items, types, req):
+    """{type id: item}: every item on one block type, best place first, more important items (earlier) first."""
+    places = [block_place(req, t.get("cells") or []) for t in types]
+    pairs = sorted(((place_score(it.get("place", "anywhere"), places[j]), -i, -j, i, j)
+                    for i, it in enumerate(items) for j in range(len(types))), reverse=True)
+    used_i, used_j, out = set(), set(), {}
+    for _, _, _, i, j in pairs:
+        if i in used_i or j in used_j:
+            continue
+        used_i.add(i)
+        used_j.add(j)
+        out[types[j]["id"]] = dict(items[i], at=places[j])
+    return out
+
+
+def plan_objects(ctx, job, concept, types, use_cache):
+    """The plan of this request: scene fields + objects {type id: item}. Cached per prompt + board."""
+    req = job.req
+    pk = plan_key(concept, req)
+    cached = ctx.load_json(os.path.join(ctx.plans_dir, pk + ".json")) if use_cache else None
+    if cached and all(t["id"] in (cached.get("objects") or {}) for t in types):
+        plan = cached
+    elif (req.get("plan_mode") or "list") == "roles":
+        plan = plan_from_roles(ctx, job, concept, types, use_cache)
+    else:
+        style = ctx.style_of(req.get("style_of"))
+        head, items = make_list(ctx, job, concept, len(types), style, use_cache)
+        plan = dict(style) if style else dict(head)
+        plan["objects"] = dict((style or {}).get("objects") or {})
+        plan["objects"].update(assign_items(items, types, req))
+        plan["items"] = list((style or {}).get("items") or []) + items
+    env = plan.get("env") if isinstance(plan.get("env"), dict) else {}
+    plan["env"] = {"floor": env.get("floor") or "#cccccc", "wall": env.get("wall") or "#eeeeee"}
+    if not isinstance(plan.get("palette"), list):
+        plan["palette"] = []
+    if not isinstance(plan.get("scene_description"), str) or not plan["scene_description"].strip():
+        plan["scene_description"] = f"A pop-up store interior in the style of {concept}."
+    drop_people(plan, concept, req["max_height"], job)   # objects only (also fixes plans saved before this rule)
+    ctx.save_json(os.path.join(ctx.plans_dir, pk + ".json"), plan)
+    announce_list(ctx, job, plan, types)
+    return plan
+
+
+def plan_from_roles(ctx, job, concept, types, use_cache):
+    """--plan roles: the older plan, one object per block type from its role hint."""
+    req = job.req
+    style = ctx.style_of(req.get("style_of"))
+    claude_ok, why = ctx.client.available()
+    if claude_ok:
+        plan = make_plan(ctx, job, concept, types, style)
+    elif req["mode"] == "claude":
+        raise GenError(why)
+    else:
+        job.note("Claude not set up (" + why + "): template prompts for FLUX, no photo-based art direction")
+        plan = template_plan(concept, types, req, style)
+    if style:  # keep the scene style of the earlier plan, add the new objects to it
+        merged = dict(style)
+        merged["objects"] = dict(style.get("objects", {}))
+        merged["objects"].update(plan["objects"])
+        plan = merged
+    return plan
+
+
+def announce_list(ctx, job, plan, types):
+    """The object list in the server log, in Unity's Console (job message) and in the run folder."""
+    objs = plan.get("objects") or {}
+    lines = []
+    for t in types:
+        o = objs.get(t["id"]) or {}
+        where = ", ".join(cell_name(*rc) for rc in t.get("cells") or []) or "not on the board"
+        lines.append(f"{t['id']} ({where}, {o.get('at') or block_place(job.req, t.get('cells') or [])}) <- "
+                     f"{o.get('label', '?')} [belongs: {o.get('place', '-')}]")
+    job.note(f"object list ({len(types)}):\n  " + "\n  ".join(lines))
+    job.set_message("object list: " + ", ".join(f"{t['id']} = {(objs.get(t['id']) or {}).get('label', '?')}" for t in types))
+    try:
+        prefix = job.req.get("request_id") or job.id
+        ctx.save_json(os.path.join(run_dir(ctx, job), prefix + "_objects.json"),
+                      {"concept": job.req["prompt"], "title": plan.get("title"), "items": plan.get("items"),
+                       "objects": {t["id"]: objs.get(t["id"]) for t in types}})
+    except Exception as e:   # only a record; never stop the job for it
+        job.note(f"could not save the object list in the run folder: {e}")
 
 
 # ---------------------------------------------------------------------------- step 2a: shape programs (Claude)
@@ -517,16 +787,16 @@ def mesh_engine(ctx):
     return [script, sorted((k, v) for k, v in os.environ.items() if k.startswith("TRELLIS2_"))]
 
 
-def obj_key(mode, concept, req, t, engine=""):
+def obj_key(mode, concept, req, t, engine="", item=None):
     extra = [layout_sig(req), req["rows"], req["cols"], req.get("layout_marker") or "flat"] if mode == "layout" else []
     if engine and mode in ("photoreal", "layout"):
         extra.append(engine)
+    if item is not None:   # planned modes: the object is the list item (layout: cut out at this type's cells)
+        return key_of("obj", 2, mode, concept, item.get("label") or "", item.get("prompt") or "", item.get("height_m"),
+                      req["cell_size"], req["max_height"], req.get("model") or "", req.get("seed", 0),
+                      t["id"] if mode == "layout" else "", *extra)
     return key_of("obj", 1, mode, concept, t["id"], t.get("role") or "", t.get("prompt") or "",
                   req["cell_size"], req["max_height"], req.get("model") or "", req.get("seed", 0), *extra)
-
-
-def plan_key(concept, req):
-    return key_of("plan", 1, concept, req.get("model") or "")
 
 
 def run_job(ctx, job):
@@ -553,9 +823,24 @@ def _generate(ctx, job):
     req, mode, concept = job.req, job.req["mode"], job.req["prompt"]
     types = job.types
     use_cache = not req.get("no_cache")
+    if mode in ("mock", "mock_glb"):
+        run_mock(ctx, job, concept, types, use_cache)
+        return
+
+    # 1) the object list from the prompt, one item per block type, put on the blocks by where they stand
+    plan = plan_objects(ctx, job, concept, types, use_cache)
+    job.set_scene(plan)
+    if mode == "layout":
+        use_measured_env(ctx, job)
+
+    # 2) objects already made for the same item come from the cache, the rest are made from the list
     todo = []
     for t in types:
-        k = obj_key(mode, concept, req, t, mesh_engine(ctx))
+        item = plan["objects"][t["id"]]
+        if t.get("prompt"):       # a prompt given by the caller for this type wins
+            item = dict(item, prompt=t["prompt"])
+            plan["objects"][t["id"]] = item
+        k = obj_key(mode, concept, req, t, mesh_engine(ctx), item)
         meta = ctx.cache_get(k) if use_cache else None
         if meta and looks_like_person(meta.get("label"), meta.get("prompt")):
             job.note(f"{t['id']}: the stored '{meta.get('label')}' is a person or figure; making an object instead")
@@ -563,66 +848,14 @@ def _generate(ctx, job):
         if meta:
             finish(ctx, job, t["id"], cached=True,
                    **{f: meta[f] for f in ("kind", "label", "prompt", "files", "height_m", "image_prompt") if f in meta})
-        else:
-            todo.append((t, k))
-    if not todo:
-        plan = ctx.load_json(os.path.join(ctx.plans_dir, plan_key(concept, req) + ".json"))
-        job.set_scene(plan or {"title": concept[:40], "env": mock_gen.env_colours(concept)})
-        if plan and mode == "photoreal":
-            attach_concept_photo(ctx, job, concept, plan)
-        if mode == "layout":
-            use_measured_env(ctx, job)
-        return
-
-    if mode in ("mock", "mock_glb"):
-        job.set_scene({"title": "mock: " + concept[:30], "env": mock_gen.env_colours(concept)})
-        for t, k in todo:
-            job.update_obj(t["id"], status="running")
-            job.set_message(f"mock {t['id']}")
-            time.sleep(ctx.mock_delay)
-            obj = mock_gen.mock_object(t["id"], t.get("role"), concept, req["cell_size"], req["max_height"])
-            height = round(meshing.bounds(meshing.build(obj["parts"]))[1][2], 3)
-            if mode == "mock":
-                files, kind = save_shape(ctx, k, obj), "shape"
-            else:
-                mock_gen.mock_glb(obj, os.path.join(ctx.files_dir, k + ".glb"))
-                files, kind = {"glb": k + ".glb"}, "glb"
-            meta = {"kind": kind, "label": obj["label"], "prompt": obj["prompt"], "files": files, "height_m": height}
-            ctx.cache_put(k, meta)
-            finish(ctx, job, t["id"], **meta)
-        return
-
-    # --- plan (shared by claude and photoreal)
-    style = ctx.style_of(req.get("style_of"))
-    pk = plan_key(concept, req)
-    cached_plan = ctx.load_json(os.path.join(ctx.plans_dir, pk + ".json")) if use_cache else None
-    base = style or cached_plan
-    claude_ok, why = ctx.client.available()
-    todo_types = [t for t, _ in todo]
-    if claude_ok:
-        plan = make_plan(ctx, job, concept, todo_types, base)
-    elif mode == "claude":
-        raise GenError(why)
-    else:
-        job.note("Claude not set up (" + why + "): template prompts for FLUX, no photo-based art direction")
-        plan = template_plan(concept, todo_types, req, base)
-    if base:  # keep the scene style of the earlier plan, add the new objects to it
-        merged = dict(base)
-        merged["objects"] = dict(base.get("objects", {}))
-        merged["objects"].update(plan["objects"])
-        plan = merged
-    drop_people(plan, concept, req["max_height"], job)   # objects only (also fixes plans saved before this rule)
-    ctx.save_json(os.path.join(ctx.plans_dir, pk + ".json"), plan)
-    job.set_scene(plan)
-    if mode == "layout":
-        use_measured_env(ctx, job)
-    for t, _ in todo:
-        item = plan["objects"][t["id"]]
-        if t.get("prompt"):       # a prompt given by the caller for this type wins
-            item = dict(item, prompt=t["prompt"])
-            plan["objects"][t["id"]] = item
+            continue
+        todo.append((t, k))
         job.update_obj(t["id"], label=item.get("label", ""), prompt=item.get("prompt", ""),
                        height_m=item.get("height_m"))
+    if not todo:
+        if mode == "photoreal":
+            attach_concept_photo(ctx, job, concept, plan)
+        return
 
     if mode == "claude":
         run_claude_shapes(ctx, job, concept, plan, todo)
@@ -630,6 +863,32 @@ def _generate(ctx, job):
         run_layout(ctx, job, concept, plan, todo)
     else:
         run_photoreal(ctx, job, concept, plan, todo)
+
+
+def run_mock(ctx, job, concept, types, use_cache):
+    """mock / mock_glb: fake objects per block type from its role (no list, no AI)."""
+    req, mode = job.req, job.req["mode"]
+    job.set_scene({"title": "mock: " + concept[:30], "env": mock_gen.env_colours(concept)})
+    for t in types:
+        k = obj_key(mode, concept, req, t, mesh_engine(ctx))
+        meta = ctx.cache_get(k) if use_cache else None
+        if meta:
+            finish(ctx, job, t["id"], cached=True,
+                   **{f: meta[f] for f in ("kind", "label", "prompt", "files", "height_m", "image_prompt") if f in meta})
+            continue
+        job.update_obj(t["id"], status="running")
+        job.set_message(f"mock {t['id']}")
+        time.sleep(ctx.mock_delay)
+        obj = mock_gen.mock_object(t["id"], t.get("role"), concept, req["cell_size"], req["max_height"])
+        height = round(meshing.bounds(meshing.build(obj["parts"]))[1][2], 3)
+        if mode == "mock":
+            files, kind = save_shape(ctx, k, obj), "shape"
+        else:
+            mock_gen.mock_glb(obj, os.path.join(ctx.files_dir, k + ".glb"))
+            files, kind = {"glb": k + ".glb"}, "glb"
+        meta = {"kind": kind, "label": obj["label"], "prompt": obj["prompt"], "files": files, "height_m": height}
+        ctx.cache_put(k, meta)
+        finish(ctx, job, t["id"], **meta)
 
 
 def run_claude_shapes(ctx, job, concept, plan, todo):
@@ -674,8 +933,8 @@ def attach_concept_photo(ctx, job, concept, plan):
 
 
 def art_direction_prompt(concept, plan, items):
-    lines = [f'- {t["id"]}: {plan["objects"][t["id"]].get("label", "")} (role "{t.get("role") or "none"}"): '
-             f'{plan["objects"][t["id"]].get("prompt", "")}' for t, _ in items]
+    lines = [f'- {t["id"]}: {plan["objects"][t["id"]].get("label", "")}: {plan["objects"][t["id"]].get("prompt", "")}'
+             for t, _ in items]
     return f"""The image is a concept photo of a pop-up space for the concept "{concept}".
 Each object below will be drawn alone as a product photo by an image model and then turned into a 3D model.
 For every object write the image prompt so that the object clearly belongs in this photo: the same materials,
