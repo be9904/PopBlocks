@@ -22,6 +22,8 @@
 // (Door Step long, limited by the floor there) with the agent off. The door is on the side of the cell with the most
 // free floor beyond the grid edge (from the room's size); with an object on the cell, the nearest free part of that
 // edge. A cell with no free floor beyond it: visitors appear and disappear on the cell itself.
+//   - / +: fewer / more visitors (also the numpad keys; 0 .. Max Count). More: the new ones come in one by one at the
+//      entrance. Fewer: the extra ones walk out at the exit (those away are just not coming back).
 //   P: visitors on / off (not while typing a prompt). Off: everyone is gone at once. On: they come in one by one at
 //      the entrance again (also when Play starts), not all at the same moment.
 //
@@ -66,7 +68,8 @@ public class CrowdSimulation : MonoBehaviour
     [Header("Visitors")]
     [Tooltip("Show the visitors when Play starts (P turns them on and off)")]
     public bool show = true;
-    [Range(0, 20)] public int count = 7;
+    [Tooltip("How many visitors (- / + during Play)")]
+    [Range(0, 30)] public int count = 7;
     [Tooltip("Walking speed range (m/s)")]
     public Vector2 speedRange = new Vector2(0.75f, 1.25f);
     [Tooltip("Seconds a visitor looks at an object")]
@@ -78,6 +81,9 @@ public class CrowdSimulation : MonoBehaviour
     [Tooltip("Height range of the figures (m)")]
     public Vector2 heightRange = new Vector2(1.6f, 1.85f);
     public bool castShadows = true;
+    [Tooltip("How colourful the clothes are: 1 = the palette as it is (muted everyday colours), 0 = grey, 2 = twice as " +
+             "colourful. Applies from each visitor's next visit")]
+    [Range(0f, 2f)] public float colorSaturation = 1f;
 
     [Header("NavMesh")]
     [Tooltip("Walkable only on the board grid (C1..C4 x R1..R6), not in the aisles around it")]
@@ -122,6 +128,7 @@ public class CrowdSimulation : MonoBehaviour
         public bool walking, inside, leaving;
         public int stopsLeft, exitTries;
         public int stage;            // Away, WalkIn, Roam, WalkOut
+        public bool retiring;        // Count went down: walks out and is gone
         public Vector3 walkTo, outside;   // straight walk in / out (off the NavMesh); outside = where it leaves
         public bool outsideExit;
     }
@@ -145,9 +152,11 @@ public class CrowdSimulation : MonoBehaviour
     float toastUntil;
     GUIStyle toastStyle;
 
-    static readonly Color[] Shirts = { Hex(0xC0392B), Hex(0x2E86DE), Hex(0x27AE60), Hex(0xF39C12), Hex(0x8E44AD),
-                                       Hex(0xECF0F1), Hex(0x2C3E50), Hex(0xD35400), Hex(0x16A085), Hex(0xE84393) };
-    static readonly Color[] Pants = { Hex(0x2C3E50), Hex(0x1E272E), Hex(0x576574), Hex(0xC8B68F), Hex(0x34495E) };
+    // everyday clothing: greys, navy, beige, olive, muted earth tones (Color Saturation mutes them further)
+    static readonly Color[] Shirts = { Hex(0x8A9BA8), Hex(0x6B7A8F), Hex(0xA89F91), Hex(0x7D8471), Hex(0xB5A48B),
+                                       Hex(0x5E6B5A), Hex(0x9C7B6B), Hex(0xD8D2C4), Hex(0x3E4A59), Hex(0x8C6E63),
+                                       Hex(0x4F5D52), Hex(0xC9C2B6) };
+    static readonly Color[] Pants = { Hex(0x2F3640), Hex(0x3B4252), Hex(0x5A5A5A), Hex(0x8B7D6B), Hex(0x2B2B2B), Hex(0x4A5568) };
     static readonly Color[] Skins = { Hex(0xF1C27D), Hex(0xE0AC69), Hex(0xC68642), Hex(0x8D5524), Hex(0xFFDBAC) };
     static readonly Color[] Hairs = { Hex(0x2B1D14), Hex(0x3B2219), Hex(0x1B1B1B), Hex(0xA0784A), Hex(0xD9B48F) };
 
@@ -408,16 +417,65 @@ public class CrowdSimulation : MonoBehaviour
 
     static string Xz(Vector3 p) { return "(" + p.x.ToString("0.0") + ", " + p.z.ToString("0.0") + ")"; }
 
+    /// <summary>Number of visitors (0 .. 30). More: they come in one by one; fewer: the extra ones walk out.</summary>
+    public void SetCount(int n)
+    {
+        int was = count;
+        count = Mathf.Clamp(n, 0, 30);
+        if (count == was) return;
+        int inside = InsideCount;
+        toast = "Visitors: " + count + (count > was ? (show ? "  (they come in one by one at " + entranceCell + ")" : "")
+                                                    : (show && inside > count ? "  (" + (inside - count) + " walk out at " + exitCell + ")" : "")) +
+                (show ? "" : "  (off: P)") + "   - / +";
+        toastUntil = Time.unscaledTime + 2.5f;
+        Debug.Log("[Crowd] visitors: " + was + " -> " + count);
+        if (show && navInstance.valid) SyncCount();
+    }
+
+    // Count changed: new visitors start away (they come in one by one); extra ones away go now, extra ones inside walk
+    // out (retiring) and are gone once they are out
     void SyncCount()
     {
-        while (visitors.Count > Mathf.Max(0, count))
+        int want = Mathf.Max(0, count);
+        for (int i = visitors.Count - 1; i >= 0; i--)   // retired visitors who are out now
         {
-            var v = visitors[visitors.Count - 1];
-            visitors.RemoveAt(visitors.Count - 1);
+            var v = visitors[i];
+            if (!v.retiring || v.inside) continue;
             if (v.root != null) Destroy(v.root.gameObject);
+            visitors.RemoveAt(i);
         }
+        int staying = 0;
+        foreach (var v in visitors) if (!v.retiring) staying++;
+        for (int i = visitors.Count - 1; i >= 0 && staying > want; i--)   // too many: first the ones away
+        {
+            var v = visitors[i];
+            if (v.retiring || v.inside) continue;
+            if (v.root != null) Destroy(v.root.gameObject);
+            visitors.RemoveAt(i);
+            staying--;
+        }
+        for (int i = visitors.Count - 1; i >= 0 && staying > want; i--)   // then the ones inside walk out
+        {
+            var v = visitors[i];
+            if (v.retiring) continue;
+            v.retiring = true;
+            staying--;
+        }
+        foreach (var v in visitors)   // Count went up again: walking out ones stay after all (they come back later)
+            if (staying < want && v.retiring) { v.retiring = false; staying++; }
         if (crowdRoot == null) crowdRoot = new GameObject("Crowd").transform;
-        while (visitors.Count < count) visitors.Add(MakeVisitor(visitors.Count));   // away: they come in one by one
+        for (; staying < want; staying++) visitors.Add(MakeVisitor(visitors.Count));   // away: they come in one by one
+    }
+
+    bool CountSettled()
+    {
+        int staying = 0;
+        foreach (var v in visitors)
+        {
+            if (v.retiring) return false;
+            staying++;
+        }
+        return staying == count;
     }
 
     // ------------------------------------------------------------ coming in and leaving
@@ -519,7 +577,7 @@ public class CrowdSimulation : MonoBehaviour
         if (Time.time < nextEntry) return;
         Visitor next = null;
         foreach (var v in visitors)
-            if (!v.inside && Time.time >= v.awayUntil) { next = v; break; }
+            if (!v.inside && !v.retiring && Time.time >= v.awayUntil) { next = v; break; }
         if (next == null) return;
         Vector3 inDoor, outDoor;
         bool walkIn;
@@ -599,7 +657,8 @@ public class CrowdSimulation : MonoBehaviour
                 v.agent.enabled = true;
                 v.agent.Warp(to);
                 v.stage = Roam;
-                NewTarget(v);
+                if (v.retiring) HeadOut(v);
+                else NewTarget(v);
             }
             else Leave(v, true);
             return;
@@ -627,8 +686,12 @@ public class CrowdSimulation : MonoBehaviour
 #if ENABLE_INPUT_SYSTEM
         Keyboard k = Keyboard.current;
         if (k != null && !PromptBar.IsTyping && k.pKey.wasPressedThisFrame) Toggle();
+        if (k != null && !PromptBar.IsTyping && (k.minusKey.wasPressedThisFrame || k.numpadMinusKey.wasPressedThisFrame)) SetCount(count - 1);
+        if (k != null && !PromptBar.IsTyping && (k.equalsKey.wasPressedThisFrame || k.numpadPlusKey.wasPressedThisFrame)) SetCount(count + 1);
 #else
         if (!PromptBar.IsTyping && Input.GetKeyDown(KeyCode.P)) Toggle();
+        if (!PromptBar.IsTyping && (Input.GetKeyDown(KeyCode.Minus) || Input.GetKeyDown(KeyCode.KeypadMinus))) SetCount(count - 1);
+        if (!PromptBar.IsTyping && (Input.GetKeyDown(KeyCode.Equals) || Input.GetKeyDown(KeyCode.KeypadPlus))) SetCount(count + 1);
 #endif
         if (!navInstance.valid) return;
         if (Time.unscaledTime >= nextObstacleScan)
@@ -643,7 +706,7 @@ public class CrowdSimulation : MonoBehaviour
         }
         UpdateOverlay();
         if (!show) return;
-        if (visitors.Count != count) SyncCount();
+        if (!CountSettled()) SyncCount();
         EnterNext();
         float dt = Time.deltaTime;
         foreach (var v in visitors) if (v.inside) Step(v, dt);
@@ -662,6 +725,11 @@ public class CrowdSimulation : MonoBehaviour
         {
             KeepOnNavMesh(v);
             return;
+        }
+        if (v.retiring && !v.leaving)   // Count went down: off to the exit now
+        {
+            HeadOut(v);
+            if (!v.inside) return;
         }
         if (v.walking && v.leaving)
         {
@@ -887,10 +955,19 @@ public class CrowdSimulation : MonoBehaviour
         return v;
     }
 
+    // clothes colour with Color Saturation applied (hue and brightness kept); rounded so materials are shared
+    Color Mute(Color c)
+    {
+        float h, sat, v;
+        Color.RGBToHSV(c, out h, out sat, out v);
+        Color m = Color.HSVToRGB(h, Mathf.Clamp01(sat * Mathf.Max(0f, colorSaturation)), v);
+        return new Color(Mathf.Round(m.r * 64f) / 64f, Mathf.Round(m.g * 64f) / 64f, Mathf.Round(m.b * 64f) / 64f, 1f);
+    }
+
     // colours, height and pace of one visit
     void Dress(Visitor v)
     {
-        Color shirt = Shirts[Random.Range(0, Shirts.Length)], pants = Pants[Random.Range(0, Pants.Length)];
+        Color shirt = Mute(Shirts[Random.Range(0, Shirts.Length)]), pants = Mute(Pants[Random.Range(0, Pants.Length)]);
         Color skin = Skins[Random.Range(0, Skins.Length)], hair = Hairs[Random.Range(0, Hairs.Length)];
         foreach (var r in v.shirt) r.sharedMaterial = MaterialFor(shirt);
         foreach (var r in v.pants) r.sharedMaterial = MaterialFor(pants);
