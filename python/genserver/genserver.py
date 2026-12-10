@@ -245,8 +245,10 @@ class Server:
         self.trellis_missing = missing_gpu_packages(self.trellis_python) if a.gpu else []
         # checked once at start: torch must see the GPU (a container can lose it, or --gpu can name a missing one)
         self.gpu_count = visible_gpus(self.trellis_python, a.gpu) if a.gpu and self.trellis_missing == [] else None
-        self.trellis_script = a.trellis_script or os.path.join(models, "run_trellis.py")
-        self.flux_script = a.flux_script or os.path.join(HERE, "flux_image.py")
+        # absolute: the scripts run with their own folder as the working directory, so a relative path given on the
+        # command line (--trellis-script ../blockstage/models/run_trellis2.py) would point to the wrong place there
+        self.trellis_script = os.path.abspath(a.trellis_script) if a.trellis_script else os.path.join(models, "run_trellis.py")
+        self.flux_script = os.path.abspath(a.flux_script) if a.flux_script else os.path.join(HERE, "flux_image.py")
         self.gpu = a.gpu
         self.gpu_name = (a.gpu_info or {}).get("name", "")
         self.parallel = a.parallel
