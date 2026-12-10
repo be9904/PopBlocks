@@ -41,6 +41,8 @@ public class BoardStatusHud : MonoBehaviour
 
     [Tooltip("Add VirtualBoardPanel (T key: place blocks without the physical board) when the scene has none")]
     public bool autoAddVirtualBoard = true;
+    [Tooltip("Add the visitors (CrowdSimulation: NavMesh of the free floor and 7 people walking) when the scene has none")]
+    public bool autoAddCrowd = true;
 
     readonly List<string> lines = new List<string>();
     BlockBoardSpawner spawner;
@@ -61,6 +63,8 @@ public class BoardStatusHud : MonoBehaviour
             gameObject.AddComponent<PromptBar>();
         if (autoAddVirtualBoard && FindFirstObjectByType<VirtualBoardPanel>() == null)
             gameObject.AddComponent<VirtualBoardPanel>();
+        if (autoAddCrowd && FindFirstObjectByType<CrowdSimulation>() == null)
+            gameObject.AddComponent<CrowdSimulation>();
         startTime = Time.unscaledTime;
         if (receiver == null) return;
         receiver.BlockPlaced += OnPlaced;
@@ -175,7 +179,7 @@ public class BoardStatusHud : MonoBehaviour
         }
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off   I: stronger lights on/off   T: virtual board");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off   I: stronger lights on/off   T: virtual board   P: visitors on/off");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;
