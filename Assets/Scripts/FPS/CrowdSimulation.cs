@@ -13,10 +13,16 @@
 //  - It is built for its own agent type (NavMesh.CreateSettings), so the radius fits the 0.8 m aisles.
 //  - Debug mode (L) shows the walkable NavMesh as a green overlay on the floor.
 //
+// Visitors come in at the Entrance Cell (R1C1), one at a time (Entry Interval apart), walk around freely (Stops Before
+// Leaving: objects to look at or free spots), then walk to the Exit Cell (R6C4) and leave there. A visitor who left
+// comes in again after Away Seconds with new colours and height, so about Count people are in the store. A cell with
+// an object on it: the nearest walkable point next to it is the door.
+//   P: visitors on / off (not while typing a prompt). Off: everyone is gone at once. On: they come in one by one at
+//      the entrance again (also when Play starts), not all at the same moment.
+//
 // Visitors: one NavMeshAgent each (avoidance keeps them apart), a figure made of a few primitives (no assets) with a
 // walk cycle driven by their speed. One Update here moves all of them. People are on the Ignore Raycast layer and have
 // one capsule collider, so the player bumps into them but aiming and clicking ignore them.
-//   P: visitors on / off (not while typing a prompt)
 //
 // BoardStatusHud adds this component by itself (autoAddCrowd). Every step is logged ([Crowd] ...).
 
@@ -37,6 +43,18 @@ public class CrowdSimulation : MonoBehaviour
     public BlockBoardSpawner spawner;
     [Tooltip("Empty = the first FirstPersonController in the scene (visitors step around it)")]
     public FirstPersonController player;
+
+    [Header("Flow")]
+    [Tooltip("Board cell where visitors come in")]
+    public string entranceCell = "R1C1";
+    [Tooltip("Board cell where visitors leave")]
+    public string exitCell = "R6C4";
+    [Tooltip("Seconds between two visitors coming in")]
+    public Vector2 entryInterval = new Vector2(1.5f, 3f);
+    [Tooltip("Stops (an object to look at, or a free spot) a visitor makes before leaving")]
+    public Vector2Int stopsBeforeLeaving = new Vector2Int(3, 6);
+    [Tooltip("Seconds a visitor who left stays away before coming in again")]
+    public Vector2 awaySeconds = new Vector2(3f, 10f);
 
     [Header("Visitors")]
     [Tooltip("Show the visitors when Play starts (P turns them on and off)")]
@@ -66,18 +84,32 @@ public class CrowdSimulation : MonoBehaviour
 
     /// <summary>True once the NavMesh is built.</summary>
     public bool NavMeshReady { get { return navInstance.valid; } }
-    /// <summary>Visitors that exist now (shown or hidden).</summary>
+    /// <summary>Visitors that exist now (inside or away).</summary>
     public int VisitorCount { get { return visitors.Count; } }
+    /// <summary>Visitors in the store now.</summary>
+    public int InsideCount
+    {
+        get
+        {
+            int n = 0;
+            foreach (var v in visitors) if (v.inside) n++;
+            return n;
+        }
+    }
 
     class Visitor
     {
         public NavMeshAgent agent;
-        public Transform root, body, hipL, hipR, armL, armR;
+        public Transform root, body, figure, hipL, hipR, armL, armR;
+        public CapsuleCollider capsule;
+        public readonly List<Renderer> shirt = new List<Renderer>(), pants = new List<Renderer>(),
+                                       skin = new List<Renderer>(), hair = new List<Renderer>();
         public float scale, stride, phase, swing;
         public Transform look;       // object being looked at (null: a free spot)
         public Vector3 target;
-        public float wait, stuck;
-        public bool walking;
+        public float wait, stuck, awayUntil;
+        public bool walking, inside, leaving;
+        public int stopsLeft, exitTries;
     }
 
     readonly List<Visitor> visitors = new List<Visitor>();
@@ -92,6 +124,10 @@ public class CrowdSimulation : MonoBehaviour
     GameObject overlay;
     Mesh overlayMesh;
     Material overlayMaterial;
+    float nextEntry;
+    string toast;              // short on-screen note after P
+    float toastUntil;
+    GUIStyle toastStyle;
 
     static readonly Color[] Shirts = { Hex(0xC0392B), Hex(0x2E86DE), Hex(0x27AE60), Hex(0xF39C12), Hex(0x8E44AD),
                                        Hex(0xECF0F1), Hex(0x2C3E50), Hex(0xD35400), Hex(0x16A085), Hex(0xE84393) };
@@ -271,20 +307,36 @@ public class CrowdSimulation : MonoBehaviour
 
     // ------------------------------------------------------------ on / off
 
-    /// <summary>Shows or hides the visitors (made the first time they are shown).</summary>
-    public void SetShown(bool on)
+    /// <summary>P: visitors on / off.</summary>
+    [ContextMenu("Toggle visitors")]
+    public void Toggle()
+    {
+        SetShown(!show, true);
+    }
+
+    /// <summary>Off: everyone is gone at once. On: they come in one by one at the entrance.</summary>
+    public void SetShown(bool on, bool announce = false)
     {
         show = on;
-        if (on && !navInstance.valid) return;
-        if (crowdRoot == null && on) crowdRoot = new GameObject("Crowd").transform;
-        if (crowdRoot != null) crowdRoot.gameObject.SetActive(on);
-        if (on)
+        foreach (var v in visitors) Leave(v, false);   // nobody is inside; on: they come in again one by one
+        nextEntry = Time.time;
+        if (announce)
         {
-            SyncCount();
-            foreach (var v in visitors) KeepOnNavMesh(v);
+            toast = on ? "Visitors on: they come in one by one at " + entranceCell + " and leave at " + exitCell + "   (P)"
+                       : "Visitors off   (P)";
+            toastUntil = Time.unscaledTime + 3f;
         }
-        Debug.Log("[Crowd] visitors " + (on ? "on (" + visitors.Count + ")" : "off") + "   (P)");
+        if (on && !navInstance.valid) return;   // Start turns them on when the NavMesh is built
+        if (crowdRoot == null) crowdRoot = new GameObject("Crowd").transform;
+        if (on) SyncCount();
+        Vector3 inDoor, outDoor;
+        bool doors = DoorPoint(entranceCell, out inDoor) & DoorPoint(exitCell, out outDoor);
+        Debug.Log("[Crowd] visitors " + (on ? "on: " + visitors.Count + ", one by one at " + entranceCell + " " + Xz(inDoor) +
+                  ", leaving at " + exitCell + " " + Xz(outDoor) + (doors ? "" : " (a door cell is not on the board)") : "off") +
+                  "   (P)");
     }
+
+    static string Xz(Vector3 p) { return "(" + p.x.ToString("0.0") + ", " + p.z.ToString("0.0") + ")"; }
 
     void SyncCount()
     {
@@ -294,12 +346,84 @@ public class CrowdSimulation : MonoBehaviour
             visitors.RemoveAt(visitors.Count - 1);
             if (v.root != null) Destroy(v.root.gameObject);
         }
-        for (int tries = 0; visitors.Count < count && tries < count * 3; tries++)
+        if (crowdRoot == null) crowdRoot = new GameObject("Crowd").transform;
+        while (visitors.Count < count) visitors.Add(MakeVisitor(visitors.Count));   // away: they come in one by one
+    }
+
+    // ------------------------------------------------------------ coming in and leaving
+
+    // the walkable point at a door cell (next to it when an object stands on it)
+    bool DoorPoint(string cell, out Vector3 point)
+    {
+        point = Vector3.zero;
+        Vector3 c;
+        if (spawner == null || !spawner.TryLabelToWorld(cell, out c))
         {
-            Vector3 p;
-            if (!RandomFloorPoint(null, 1.5f, out p)) break;
-            visitors.Add(MakeVisitor(p, visitors.Count));
+            if (room == null) return false;
+            c = cell == entranceCell ? room.EntrancePoint() : builtBounds.max;   // no board: entrance aisle / far corner
         }
+        c.y = floorY;
+        NavMeshHit hit;
+        if (!NavMesh.SamplePosition(c, out hit, 2.5f, filter)) return false;
+        point = hit.position;
+        return true;
+    }
+
+    // the next visitor comes in when the entrance is clear and Entry Interval has passed
+    void EnterNext()
+    {
+        if (Time.time < nextEntry) return;
+        Visitor next = null;
+        foreach (var v in visitors)
+            if (!v.inside && Time.time >= v.awayUntil) { next = v; break; }
+        if (next == null) return;
+        Vector3 door;
+        if (!DoorPoint(entranceCell, out door)) { nextEntry = Time.time + 1f; return; }
+        bool busy = player != null && Flat(player.transform.position - door) < 0.8f;
+        foreach (var v in visitors) busy |= v.inside && Flat(v.root.position - door) < 0.7f;
+        if (busy) { nextEntry = Time.time + 0.5f; return; }   // the one before is still in the doorway
+        Enter(next, door);
+        nextEntry = Time.time + Random.Range(entryInterval.x, entryInterval.y);
+    }
+
+    void Enter(Visitor v, Vector3 door)
+    {
+        Dress(v);   // new colours and height for each visit
+        Vector3 inward = builtBounds.center - door;
+        inward.y = 0f;
+        v.root.SetPositionAndRotation(door, inward.sqrMagnitude > 1e-4f ? Quaternion.LookRotation(inward) : Quaternion.identity);
+        v.root.gameObject.SetActive(true);
+        v.agent.Warp(door);
+        v.inside = true;
+        v.leaving = false;
+        v.look = null;
+        v.phase = v.swing = 0f;
+        v.exitTries = 0;
+        v.stopsLeft = Random.Range(stopsBeforeLeaving.x, Mathf.Max(stopsBeforeLeaving.x, stopsBeforeLeaving.y) + 1);
+        NewTarget(v);
+    }
+
+    // walks to the exit cell
+    void HeadOut(Visitor v)
+    {
+        Vector3 door;
+        if (!DoorPoint(exitCell, out door)) { Leave(v, true); return; }
+        v.leaving = true;
+        v.look = null;
+        v.agent.updateRotation = true;
+        v.target = door;
+        v.stuck = 0f;
+        v.walking = v.agent.SetDestination(door);
+        if (!v.walking) Leave(v, true);
+    }
+
+    // gone from the store; comes back after Away Seconds
+    void Leave(Visitor v, bool comeBackLater)
+    {
+        v.inside = v.leaving = v.walking = false;
+        v.look = null;
+        if (v.root != null) v.root.gameObject.SetActive(false);
+        v.awayUntil = comeBackLater ? Time.time + Random.Range(awaySeconds.x, awaySeconds.y) : 0f;
     }
 
     // ------------------------------------------------------------ every frame
@@ -308,9 +432,9 @@ public class CrowdSimulation : MonoBehaviour
     {
 #if ENABLE_INPUT_SYSTEM
         Keyboard k = Keyboard.current;
-        if (k != null && !PromptBar.IsTyping && k.pKey.wasPressedThisFrame) SetShown(!show);
+        if (k != null && !PromptBar.IsTyping && k.pKey.wasPressedThisFrame) Toggle();
 #else
-        if (!PromptBar.IsTyping && Input.GetKeyDown(KeyCode.P)) SetShown(!show);
+        if (!PromptBar.IsTyping && Input.GetKeyDown(KeyCode.P)) Toggle();
 #endif
         if (!navInstance.valid) return;
         if (Time.unscaledTime >= nextObstacleScan)
@@ -328,8 +452,9 @@ public class CrowdSimulation : MonoBehaviour
         UpdateOverlay();
         if (!show) return;
         if (visitors.Count != count) SyncCount();
+        EnterNext();
         float dt = Time.deltaTime;
-        foreach (var v in visitors) Step(v, dt);
+        foreach (var v in visitors) if (v.inside) Step(v, dt);
     }
 
     void Step(Visitor v, float dt)
@@ -341,7 +466,19 @@ public class CrowdSimulation : MonoBehaviour
             KeepOnNavMesh(v);
             return;
         }
-        if (v.walking)
+        if (v.walking && v.leaving)
+        {
+            if (!a.pathPending && a.remainingDistance <= a.stoppingDistance + 0.3f) { Leave(v, true); return; }
+            if (a.velocity.sqrMagnitude < 0.01f && !a.pathPending) v.stuck += dt;
+            else v.stuck = 0f;
+            if (v.stuck > 3f)   // the way out is blocked (the player, an object that just arrived ...)
+            {
+                v.stuck = 0f;
+                if (Flat(v.root.position - v.target) < 1.5f || ++v.exitTries >= 3) { Leave(v, true); return; }
+                HeadOut(v);
+            }
+        }
+        else if (v.walking)
         {
             if (!a.pathPending && a.remainingDistance <= a.stoppingDistance + 0.05f)
             {
@@ -367,7 +504,11 @@ public class CrowdSimulation : MonoBehaviour
                     v.root.rotation = Quaternion.RotateTowards(v.root.rotation, Quaternion.LookRotation(d), 220f * dt);
             }
             v.wait -= dt;
-            if (v.wait <= 0f) NewTarget(v);
+            if (v.wait <= 0f)
+            {
+                if (--v.stopsLeft <= 0) HeadOut(v);   // seen enough: off to the exit
+                else NewTarget(v);
+            }
         }
         Animate(v, dt);
     }
@@ -388,6 +529,7 @@ public class CrowdSimulation : MonoBehaviour
         v.target = p;
         v.walking = v.agent.SetDestination(p);
         if (!v.walking) v.wait = 1f;
+        v.leaving = false;
     }
 
     // a place in front of an object (browseChance), else a free spot on the floor
@@ -451,7 +593,7 @@ public class CrowdSimulation : MonoBehaviour
     {
         foreach (var o in visitors)
         {
-            if (o == self || o.root == null) continue;
+            if (o == self || o.root == null || !o.inside) continue;
             if (Flat(o.root.position - p) < 0.7f) return true;
             if (o.walking && Flat(o.target - p) < 0.7f) return true;
         }
@@ -478,7 +620,7 @@ public class CrowdSimulation : MonoBehaviour
 
     void KeepOnNavMesh(Visitor v)
     {
-        if (v.agent == null || !v.agent.isActiveAndEnabled || v.agent.isOnNavMesh) return;
+        if (!v.inside || v.agent == null || !v.agent.isActiveAndEnabled || v.agent.isOnNavMesh) return;
         NavMeshHit hit;
         if (NavMesh.SamplePosition(v.root.position, out hit, 3f, filter)) v.agent.Warp(hit.position);
         else
@@ -507,62 +649,64 @@ public class CrowdSimulation : MonoBehaviour
 
     // ------------------------------------------------------------ figures
 
-    Visitor MakeVisitor(Vector3 at, int index)
+    // a visitor who is away (inactive); Enter puts it at the entrance
+    Visitor MakeVisitor(int index)
     {
         var v = new Visitor();
         var go = new GameObject("Visitor_" + (index + 1));
         go.SetActive(false);   // the agent is created on enable, with our agent type already set
         go.layer = 2;          // Ignore Raycast
         go.transform.SetParent(crowdRoot, false);
-        go.transform.SetPositionAndRotation(at, Quaternion.Euler(0f, Random.Range(0f, 360f), 0f));
         v.root = go.transform;
-        v.scale = Random.Range(heightRange.x, heightRange.y) / 1.76f;
-        v.stride = 0.7f * v.scale;
 
-        Color shirt = Shirts[Random.Range(0, Shirts.Length)], pants = Pants[Random.Range(0, Pants.Length)];
-        Color skin = Skins[Random.Range(0, Skins.Length)], hair = Hairs[Random.Range(0, Hairs.Length)];
+        v.body = Pivot(v.root, "Body", Vector3.zero);
+        v.figure = Pivot(v.body, "Figure", Vector3.zero);   // scaled by the person's height
+        v.shirt.Add(Part(PrimitiveType.Capsule, v.figure, "Torso", new Vector3(0f, 1.18f, 0f), new Vector3(0.36f, 0.36f, 0.22f)));
+        v.skin.Add(Part(PrimitiveType.Sphere, v.figure, "Head", new Vector3(0f, 1.64f, 0f), new Vector3(0.2f, 0.24f, 0.22f)));
+        v.hair.Add(Part(PrimitiveType.Sphere, v.figure, "Hair", new Vector3(0f, 1.69f, -0.015f), new Vector3(0.215f, 0.19f, 0.235f)));
+        v.hipL = Pivot(v.figure, "Hip_L", new Vector3(-0.09f, 0.86f, 0f));
+        v.hipR = Pivot(v.figure, "Hip_R", new Vector3(0.09f, 0.86f, 0f));
+        v.pants.Add(Part(PrimitiveType.Capsule, v.hipL, "Leg_L", new Vector3(0f, -0.43f, 0f), new Vector3(0.13f, 0.43f, 0.13f)));
+        v.pants.Add(Part(PrimitiveType.Capsule, v.hipR, "Leg_R", new Vector3(0f, -0.43f, 0f), new Vector3(0.13f, 0.43f, 0.13f)));
+        v.armL = Pivot(v.figure, "Shoulder_L", new Vector3(-0.23f, 1.44f, 0f));
+        v.armR = Pivot(v.figure, "Shoulder_R", new Vector3(0.23f, 1.44f, 0f));
+        v.shirt.Add(Part(PrimitiveType.Capsule, v.armL, "Arm_L", new Vector3(0f, -0.3f, 0f), new Vector3(0.095f, 0.32f, 0.095f)));
+        v.shirt.Add(Part(PrimitiveType.Capsule, v.armR, "Arm_R", new Vector3(0f, -0.3f, 0f), new Vector3(0.095f, 0.32f, 0.095f)));
 
-        v.body = new GameObject("Body").transform;
-        v.body.SetParent(v.root, false);
-        var figure = new GameObject("Figure").transform;   // scaled by the person's height
-        figure.SetParent(v.body, false);
-        figure.localScale = Vector3.one * v.scale;
-        figure.gameObject.layer = 2;
-        v.body.gameObject.layer = 2;
-
-        Part(PrimitiveType.Capsule, figure, "Torso", new Vector3(0f, 1.18f, 0f), new Vector3(0.36f, 0.36f, 0.22f), shirt);
-        Part(PrimitiveType.Sphere, figure, "Head", new Vector3(0f, 1.64f, 0f), new Vector3(0.2f, 0.24f, 0.22f), skin);
-        Part(PrimitiveType.Sphere, figure, "Hair", new Vector3(0f, 1.69f, -0.015f), new Vector3(0.215f, 0.19f, 0.235f), hair);
-        v.hipL = Pivot(figure, "Hip_L", new Vector3(-0.09f, 0.86f, 0f));
-        v.hipR = Pivot(figure, "Hip_R", new Vector3(0.09f, 0.86f, 0f));
-        Part(PrimitiveType.Capsule, v.hipL, "Leg_L", new Vector3(0f, -0.43f, 0f), new Vector3(0.13f, 0.43f, 0.13f), pants);
-        Part(PrimitiveType.Capsule, v.hipR, "Leg_R", new Vector3(0f, -0.43f, 0f), new Vector3(0.13f, 0.43f, 0.13f), pants);
-        v.armL = Pivot(figure, "Shoulder_L", new Vector3(-0.23f, 1.44f, 0f));
-        v.armR = Pivot(figure, "Shoulder_R", new Vector3(0.23f, 1.44f, 0f));
-        Part(PrimitiveType.Capsule, v.armL, "Arm_L", new Vector3(0f, -0.3f, 0f), new Vector3(0.095f, 0.32f, 0.095f), shirt);
-        Part(PrimitiveType.Capsule, v.armR, "Arm_R", new Vector3(0f, -0.3f, 0f), new Vector3(0.095f, 0.32f, 0.095f), shirt);
-
-        var col = go.AddComponent<CapsuleCollider>();   // the player bumps into people
-        col.center = new Vector3(0f, 0.88f * v.scale, 0f);
-        col.height = 1.76f * v.scale;
-        col.radius = 0.2f;
+        v.capsule = go.AddComponent<CapsuleCollider>();   // the player bumps into people
+        v.capsule.radius = 0.2f;
 
         var a = go.AddComponent<NavMeshAgent>();
         a.agentTypeID = settings.agentTypeID;
         a.radius = settings.agentRadius;
-        a.height = 1.76f * v.scale;
         a.baseOffset = 0f;
-        a.speed = Random.Range(speedRange.x, speedRange.y);
         a.acceleration = 3f;
         a.angularSpeed = 300f;
         a.stoppingDistance = 0.15f;
         a.autoBraking = true;
         a.obstacleAvoidanceType = ObstacleAvoidanceType.MedQualityObstacleAvoidance;
-        a.avoidancePriority = Random.Range(30, 70);
         v.agent = a;
-        go.SetActive(true);
-        v.wait = Random.Range(0f, 1.5f);   // start one after the other
+        Dress(v);
         return v;
+    }
+
+    // colours, height and pace of one visit
+    void Dress(Visitor v)
+    {
+        Color shirt = Shirts[Random.Range(0, Shirts.Length)], pants = Pants[Random.Range(0, Pants.Length)];
+        Color skin = Skins[Random.Range(0, Skins.Length)], hair = Hairs[Random.Range(0, Hairs.Length)];
+        foreach (var r in v.shirt) r.sharedMaterial = MaterialFor(shirt);
+        foreach (var r in v.pants) r.sharedMaterial = MaterialFor(pants);
+        foreach (var r in v.skin) r.sharedMaterial = MaterialFor(skin);
+        foreach (var r in v.hair) r.sharedMaterial = MaterialFor(hair);
+        v.scale = Random.Range(heightRange.x, heightRange.y) / 1.76f;
+        v.stride = 0.7f * v.scale;
+        v.figure.localScale = Vector3.one * v.scale;
+        v.capsule.center = new Vector3(0f, 0.88f * v.scale, 0f);
+        v.capsule.height = 1.76f * v.scale;
+        v.agent.height = 1.76f * v.scale;
+        v.agent.speed = Random.Range(speedRange.x, speedRange.y);
+        v.agent.avoidancePriority = Random.Range(30, 70);
     }
 
     static Transform Pivot(Transform parent, string name, Vector3 at)
@@ -574,7 +718,7 @@ public class CrowdSimulation : MonoBehaviour
         return t;
     }
 
-    void Part(PrimitiveType type, Transform parent, string name, Vector3 at, Vector3 scale, Color color)
+    Renderer Part(PrimitiveType type, Transform parent, string name, Vector3 at, Vector3 scale)
     {
         var go = GameObject.CreatePrimitive(type);
         go.name = name;
@@ -585,8 +729,8 @@ public class CrowdSimulation : MonoBehaviour
         go.transform.localPosition = at;
         go.transform.localScale = scale;
         var r = go.GetComponent<Renderer>();
-        r.sharedMaterial = MaterialFor(color);
         r.shadowCastingMode = castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
+        return r;
     }
 
     Material MaterialFor(Color c)
@@ -599,6 +743,20 @@ public class CrowdSimulation : MonoBehaviour
         if (m.HasProperty("_Smoothness")) m.SetFloat("_Smoothness", 0.15f);
         materials[c] = m;
         return m;
+    }
+
+    // the note after P, for a few seconds at the top of the screen
+    void OnGUI()
+    {
+        if (toast == null || Time.unscaledTime > toastUntil) return;
+        if (toastStyle == null)
+        {
+            toastStyle = new GUIStyle(GUI.skin.box) { fontSize = 15, richText = true, alignment = TextAnchor.MiddleCenter };
+            toastStyle.normal.textColor = Color.white;
+        }
+        var content = new GUIContent(toast);
+        Vector2 size = toastStyle.CalcSize(content);
+        GUI.Box(new Rect((Screen.width - size.x - 24f) * 0.5f, 56f, size.x + 24f, size.y + 10f), content, toastStyle);
     }
 
     // ------------------------------------------------------------ debug overlay
