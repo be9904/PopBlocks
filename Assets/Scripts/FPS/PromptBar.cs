@@ -69,6 +69,7 @@ public class PromptBar : MonoBehaviour
     static readonly GenerationClient.Mode[] Modes = { GenerationClient.Mode.layout, GenerationClient.Mode.mock };
     static readonly string[] ModeNames = { "layout", "mock" };
     static readonly string[] EngineNames = { "TRELLIS", "TRELLIS.2" };
+    const float GenerateWidth = 110f;
 
     bool open;
     bool focusPending;
@@ -281,18 +282,23 @@ public class PromptBar : MonoBehaviour
             return;
         }
 
-        // keys first, before the text field uses them
+        // keys first, before the text field uses them. The prompt field wraps (a text area), so Enter must never reach
+        // it: both its key event and its new-line character are used up here.
         Event e = ev;
         if (e.type == EventType.KeyDown)
         {
-            if ((e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter) && Time.unscaledTime - openedAt > 0.2f)
+            bool enterKey = e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter;
+            if (enterKey || e.character == '\n' || e.character == '\r')
             {
                 e.Use();
-                if (GUI.GetNameOfFocusedControl() == ServerFieldName) focusPending = true;   // done with the address
-                else
+                if (enterKey && Time.unscaledTime - openedAt > 0.2f)
                 {
-                    Close(true);
-                    return;
+                    if (GUI.GetNameOfFocusedControl() == ServerFieldName) focusPending = true;   // done with the address
+                    else
+                    {
+                        Close(true);
+                        return;
+                    }
                 }
             }
             if (e.keyCode == KeyCode.Escape)
@@ -311,10 +317,20 @@ public class PromptBar : MonoBehaviour
                         "      Enter: generate   Esc: cancel", small);
         if (QueueFull())
             GUILayout.Label(FullLine() + (Time.unscaledTime - refusedAt < 3f ? "   <b>Not sent.</b>" : ""), label);
+        // The prompt wraps inside the bar's width; a longer prompt makes the field taller, and since the panel stands on
+        // the bottom edge of the screen it grows upward (up to 40% of the screen height).
         GUILayout.BeginHorizontal();
+        float fieldW = Mathf.Max(160f, w - panel.padding.horizontal - GenerateWidth - 14f);
+        string shown = string.IsNullOrEmpty(prompt) ? " " : prompt;
+        float fieldH = Mathf.Clamp(field.CalcHeight(new GUIContent(shown), fieldW), 36f, Screen.height * 0.4f);
         GUI.SetNextControlName(FieldName);
-        prompt = GUILayout.TextField(prompt ?? "", 300, field, GUILayout.Height(36f));
-        if (GUILayout.Button("Generate", GUILayout.Width(110f), GUILayout.Height(36f))) generateClicked = true;
+        prompt = GUILayout.TextArea(prompt ?? "", 300, field, GUILayout.Width(fieldW), GUILayout.Height(fieldH));
+        if (prompt.IndexOf('\n') >= 0 || prompt.IndexOf('\r') >= 0)   // pasted lines: one prompt
+            prompt = prompt.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
+        GUILayout.BeginVertical(GUILayout.Width(GenerateWidth), GUILayout.Height(fieldH));
+        GUILayout.FlexibleSpace();   // the button stays at the bottom, next to the last line
+        if (GUILayout.Button("Generate", GUILayout.Width(GenerateWidth), GUILayout.Height(36f))) generateClicked = true;
+        GUILayout.EndVertical();
         GUILayout.EndHorizontal();
         if (focusPending)
         {
@@ -476,8 +492,9 @@ public class PromptBar : MonoBehaviour
         panel.border = new RectOffset(0, 0, 0, 0);
         panel.padding = new RectOffset(14, 14, 10, 12);
 
-        field = new GUIStyle(GUI.skin.textField);
+        field = new GUIStyle(GUI.skin.textArea);
         field.fontSize = 18;
+        field.wordWrap = true;   // long prompts wrap; the field grows upward
         field.alignment = TextAnchor.MiddleLeft;
         field.padding = new RectOffset(10, 10, 6, 6);
         if (font != null) field.font = font;
