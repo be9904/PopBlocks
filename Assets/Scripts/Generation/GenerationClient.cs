@@ -17,6 +17,9 @@
 // where they are put down (see BlockBoardSpawner). With the spawner's Only Registered Blocks off, a block type placed
 // after the prompt that has no object yet is generated in the same style (generateNewTypes).
 // Mesh objects (.glb / .fbx) get GeneratedLook: metallic 0, brighter colour from dark photos, neon glow (see that file).
+// Saved runs: every .glb / .fbx kept in Assets/Generated/Runs/<run>/ can be shown again without the server:
+// mock mode loads Mock Run Folder, and in Play mode right-click this component > Load saved run... picks any run
+// (LoadSavedRun). Each saved object gets <message id>_<block>_info.json next to it (label, real height).
 // Only one job runs at a time; a new prompt replaces the old one.
 
 using System;
@@ -60,7 +63,8 @@ public class GenerationClient : MonoBehaviour
     public string serverUrl = "http://127.0.0.1:64123";
     [Tooltip("layout = FLUX photo of the space drawn from the board layout (blocks as coloured boxes), each block type's " +
              "object cut out of it and made 3D with TRELLIS (GPU server). photoreal = FLUX + TRELLIS from text only. " +
-             "claude = Claude API shape programs. mock / mock_glb = fake objects for testing")]
+             "claude = Claude API shape programs. mock = the objects saved in Mock Run Folder (no server; empty folder = the " +
+             "server's fake objects). mock_glb = fake GLB objects from the server")]
     public Mode mode = Mode.layout;
     [Tooltip("Optional Claude model id, e.g. claude-opus-5-5. Empty = the server's default")]
     public string claudeModel = "";
@@ -113,6 +117,14 @@ public class GenerationClient : MonoBehaviour
     public Renderer floorRenderer;
     [Tooltip("How mesh objects (.glb / .fbx) are adjusted for the scene's lights: metallic, brightness, neon glow")]
     public GeneratedLookSettings look = new GeneratedLookSettings();
+
+    [Header("Saved runs (no server)")]
+    [Tooltip("mock mode loads the objects saved in this run folder instead of asking the server (one per block type on " +
+             "the board, the newest message's file when there are several). Empty = the server's mock objects")]
+    public string mockRunFolder = "Assets/Generated/Runs/minimalist-white-coffee-bean-and-equipme__8blocks-7ead5a";
+    [Tooltip("Height (m) for saved objects that have no height saved with them (runs saved before the _info.json " +
+             "files): the cell size still limits wide objects")]
+    public float savedDefaultHeight = 1.0f;
 
     [Header("Debug")]
     [Tooltip("Print the server's answers to the Console: its reply to a prompt and each progress message")]
@@ -294,7 +306,229 @@ public class GenerationClient : MonoBehaviour
         foreach (var e in BoardBlocks()) if (!ids.Contains(e.id)) ids.Add(e.id);
         if (includeAllRoles || ids.Count == 0)
             foreach (var r in roles) if (r != null && !string.IsNullOrEmpty(r.id) && !ids.Contains(r.id)) ids.Add(r.id);
+        if (mode == Mode.mock && !string.IsNullOrEmpty(mockRunFolder))
+        {
+            StartSavedRun(mockRunFolder, ids);   // mock: the objects of a saved run, no server
+            return;
+        }
         StartJob(ids, false);
+    }
+
+    // ------------------------------------------------------------ saved runs
+
+    /// <summary>
+    /// Shows the objects saved in a run folder (Assets/Generated/Runs/&lt;run&gt;) again, without the server: one per
+    /// block type, from the newest message in the folder. Like a prompt, the blocks on the board become the scene's
+    /// blocks. Works in Play mode.
+    /// </summary>
+    public void LoadSavedRun(string folder)
+    {
+        if (string.IsNullOrEmpty(folder)) return;
+        folder = AssetFolder(folder);
+        CurrentPrompt = "saved run: " + Path.GetFileName(folder);
+        CurrentMessageId = NewMessageId();
+        followUps = 0;
+        styleJobId = null;
+        waitingTypes.Clear();
+        if (spawner != null) spawner.RegisterBoard();
+        var ids = new List<string>(SavedRunFiles(folder).Keys);
+        ids.Sort();
+        StartSavedRun(folder, ids);
+    }
+
+    [ContextMenu("Load saved run...")]
+    void LoadSavedRunMenu()
+    {
+#if UNITY_EDITOR
+        if (!Application.isPlaying) { Debug.LogWarning("[Generation] Load saved run works in Play mode"); return; }
+        string start = Path.Combine(ProjectRoot(), (saveFolder ?? "Assets").Replace('/', Path.DirectorySeparatorChar));
+        string picked = EditorUtility.OpenFolderPanel("Saved run (a folder in " + saveFolder + ")", start, "");
+        if (!string.IsNullOrEmpty(picked)) LoadSavedRun(picked);
+#endif
+    }
+
+    void StartSavedRun(string folder, List<string> ids)
+    {
+        CancelRunning();
+        folder = AssetFolder(folder);
+        currentRequestId = CurrentMessageId;
+        objects.Clear();
+        foreach (var id in ids) objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending", messageId = currentRequestId });
+        running = StartCoroutine(LoadRun(folder, ids, generation));
+    }
+
+    IEnumerator LoadRun(string folder, List<string> ids, int gen)
+    {
+        string run = Path.GetFileName(folder);
+        Title = run;
+        Status = "loading the saved run " + run;
+        if (logServerMessages) Debug.Log("[Generation] loading saved objects from " + folder + " (no server)");
+        if (Started != null) Started(CurrentPrompt);
+        Dictionary<string, string> messageOf;
+        var files = SavedRunFiles(folder, out messageOf);
+        if (files.Count == 0)
+        {
+            Fail("no .glb / .fbx in " + folder + " (Generation Client > Mock Run Folder, or Load saved run...)", gen);
+            yield break;
+        }
+        int loaded = 0;
+        foreach (string id in ids)
+        {
+            ObjectInfo info = objects.Find(o => o.id == id);
+            string path;
+            if (!files.TryGetValue(id, out path))
+            {
+                info.status = "failed";
+                info.error = "no saved object for this block type in " + run;
+                if (logServerMessages) Debug.Log("[Generation] " + id + ": " + info.error);
+                continue;
+            }
+            info.status = "running";
+            info.messageId = messageOf[id];
+            string label, prompt;
+            float height;
+            SavedInfo(folder, path, messageOf[id], id, out label, out prompt, out height);
+            info.label = label;
+            GameObject model = null;
+            string error = null;
+#if UNITY_EDITOR
+            var asset = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            if (asset != null) model = InstantiateAsset(asset);
+#endif
+            if (model == null && path.EndsWith(".glb", StringComparison.OrdinalIgnoreCase) && GlbObjectLoader.IsAvailable)
+            {
+                byte[] data = null;
+                try { data = File.ReadAllBytes(Path.Combine(ProjectRoot(), path)); }
+                catch (Exception e) { error = e.Message; }
+                if (data != null)
+                {
+                    yield return GlbObjectLoader.Load(data, path, templateRoot, (go, err) => { model = go; error = err; });
+                    if (gen != generation) { if (model != null) Destroy(model); yield break; }
+                }
+            }
+            if (model == null)
+            {
+                info.status = "failed";
+                info.error = error ?? ("could not load " + path);
+                Debug.LogWarning("[Generation] " + id + ": " + info.error);
+                continue;
+            }
+            bool fbx = path.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
+            if (height <= 0f && logServerMessages)
+                Debug.Log("[Generation] " + id + ": no height saved with " + Path.GetFileName(path) + ", shown " +
+                          savedDefaultHeight.ToString("0.##") + " m tall (Saved Default Height)");
+            var template = GlbObjectLoader.WrapAndFit(model, "Saved_" + info.messageId + "_" + id + "_" + label, templateRoot,
+                                                      CellSize, maxHeight, glbFill, fbx ? fbxYawDegrees : glbYawDegrees,
+                                                      height > 0f ? height : savedDefaultHeight);
+            InstallTemplate(info, template, prompt, fbx ? "fbx" : "glb", path, path, "saved run");
+            loaded++;
+            Status = "loading the saved run " + run + ": " + loaded + " / " + ids.Count;
+            yield return null;
+        }
+        Status = "done: saved run " + run + " (" + loaded + " / " + ids.Count + ")";
+        if (logServerMessages) Debug.Log("[Generation] " + Status);
+        if (Finished != null) Finished("saved run");
+        running = null;
+    }
+
+    /// <summary>Block id -> newest saved .glb / .fbx in the folder (files are named &lt;message id&gt;_&lt;block&gt;.glb).</summary>
+    public static Dictionary<string, string> SavedRunFiles(string folder)
+    {
+        Dictionary<string, string> messageOf;
+        return SavedRunFiles(folder, out messageOf);
+    }
+
+    static Dictionary<string, string> SavedRunFiles(string folder, out Dictionary<string, string> messageOf)
+    {
+        var best = new Dictionary<string, string>();
+        messageOf = new Dictionary<string, string>();
+        folder = AssetFolder(folder);
+        string full = Path.Combine(ProjectRoot(), folder);
+        if (!Directory.Exists(full)) return best;
+        foreach (string f in Directory.GetFiles(full))
+        {
+            string ext = Path.GetExtension(f).ToLowerInvariant();
+            if (ext != ".glb" && ext != ".fbx") continue;
+            string stem = Path.GetFileNameWithoutExtension(f);
+            int cut = stem.IndexOf('_');
+            if (cut <= 0 || cut == stem.Length - 1) continue;
+            string msg = stem.Substring(0, cut), id = stem.Substring(cut + 1);
+            string had;
+            if (messageOf.TryGetValue(id, out had) && string.CompareOrdinal(msg, had) <= 0) continue;   // keep the newest
+            best[id] = folder + "/" + Path.GetFileName(f);
+            messageOf[id] = msg;
+        }
+        return best;
+    }
+
+    // Label, prompt and real height of a saved object: from its _info.json, else from the server's
+    // <message id>_objects.json when it was copied into the folder, else none (height 0).
+    void SavedInfo(string folder, string path, string msg, string id, out string label, out string prompt, out float height)
+    {
+        label = "";
+        prompt = "";
+        height = 0f;
+        string full = Path.Combine(ProjectRoot(), path);
+        string side = Path.Combine(Path.GetDirectoryName(full), Path.GetFileNameWithoutExtension(full) + "_info.json");
+        string list = Path.Combine(ProjectRoot(), folder, msg + "_objects.json");
+        try
+        {
+            if (File.Exists(side))
+            {
+                object o = PopJson.Parse(File.ReadAllText(side));
+                label = PopJson.Str(o, "label", "");
+                prompt = PopJson.Str(o, "prompt", "");
+                height = (float)PopJson.Num(o, "height_m", 0);
+            }
+            else if (File.Exists(list))
+            {
+                var o = PopJson.Obj(PopJson.Obj(PopJson.Parse(File.ReadAllText(list)), "objects"), id);
+                if (o != null)
+                {
+                    label = PopJson.Str(o, "label", "");
+                    prompt = PopJson.Str(o, "prompt", "");
+                    height = (float)PopJson.Num(o, "height_m", 0);
+                }
+            }
+        }
+        catch (Exception e) { Debug.LogWarning("[Generation] could not read the info of " + path + ": " + e.Message); }
+    }
+
+    // writes <file>_info.json next to a saved .glb / .fbx, so LoadSavedRun knows its label and real height
+    void WriteSavedInfo(string assetPath, ObjectInfo info, string prompt, string objectPrompt, float height)
+    {
+        if (string.IsNullOrEmpty(assetPath)) return;
+        try
+        {
+            string full = Path.Combine(ProjectRoot(), assetPath);
+            string side = Path.Combine(Path.GetDirectoryName(full), Path.GetFileNameWithoutExtension(full) + "_info.json");
+            var d = new Dictionary<string, object>
+            {
+                { "block", info.id }, { "label", info.label ?? "" }, { "prompt", objectPrompt ?? "" }, { "height_m", height },
+                { "message_id", info.messageId ?? "" }, { "scene_prompt", prompt ?? "" }, { "mode", mode.ToString() },
+                { "file", Path.GetFileName(assetPath) },
+            };
+            File.WriteAllText(side, PopJson.Serialize(d));
+#if UNITY_EDITOR
+            string sideAsset = assetPath.Substring(0, assetPath.Length - Path.GetExtension(assetPath).Length) + "_info.json";
+            AssetDatabase.ImportAsset(sideAsset);
+#endif
+        }
+        catch (Exception e) { Debug.LogWarning("[Generation] could not write the info next to " + assetPath + ": " + e.Message); }
+    }
+
+    static string ProjectRoot()
+    {
+        return Path.GetDirectoryName(Application.dataPath);
+    }
+
+    // "E:/PopBlocks/Assets/Generated/Runs/x" or "Assets\Generated\Runs\x/" -> "Assets/Generated/Runs/x"
+    static string AssetFolder(string folder)
+    {
+        string f = (folder ?? "").Trim().Replace('\\', '/').TrimEnd('/');
+        string root = ProjectRoot().Replace('\\', '/').TrimEnd('/') + "/";
+        if (f.StartsWith(root, StringComparison.OrdinalIgnoreCase)) f = f.Substring(root.Length);
+        return f;
     }
 
     /// <summary>Generate the given block types in the style of the current prompt.</summary>
@@ -682,6 +916,15 @@ public class GenerationClient : MonoBehaviour
             Debug.LogWarning("[Generation] " + info.id + " failed: " + info.error);
             yield break;
         }
+        if (!string.IsNullOrEmpty(assetPath))   // label and real height, for LoadSavedRun later
+            WriteSavedInfo(assetPath, info, prompt, PopJson.Str(o, "prompt", ""), (float)PopJson.Num(o, "height_m", 0));
+        InstallTemplate(info, template, prompt, kind, sourceFile, assetPath, mode.ToString());
+    }
+
+    // the object becomes its block type's template: look, tag, spawner, events
+    void InstallTemplate(ObjectInfo info, GameObject template, string prompt, string kind, string sourceFile,
+                         string assetPath, string modeName)
+    {
         if (kind != "shape")   // TRELLIS meshes: metallic 0, brighter colour, neon glow (see GeneratedLook.cs)
         {
             string lookNote;
@@ -695,7 +938,7 @@ public class GenerationClient : MonoBehaviour
         tag.prompt = prompt;
         tag.blockId = info.id;
         tag.label = info.label;
-        tag.mode = mode.ToString();
+        tag.mode = modeName;
         tag.file = string.IsNullOrEmpty(sourceFile) ? "" : sourceFile.Substring(sourceFile.LastIndexOf('/') + 1);
         tag.assetPath = assetPath;
 
