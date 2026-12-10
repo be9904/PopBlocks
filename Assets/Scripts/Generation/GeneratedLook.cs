@@ -8,10 +8,11 @@
 //  2) Brightness: TRELLIS bakes the light of the picture into the colour texture, so objects cut out of a dark photo
 //     (night, neon) come out dark. Colour textures whose bright parts are dark get their base colour raised, at most
 //     Max Brighten times.
-//  3) Neon glow: TRELLIS has no emission. Bright, saturated pixels that stand out from their surroundings (neon tubes,
-//     screens, signs) become an emission map, so Bloom makes them glow. A plain saturated surface (a red sofa) does
-//     not glow, because it does not stand out from its own neighbourhood.
-//  4) Glow light: a small shadowless point light in the average glow colour, so a glowing object tints the floor.
+//  3) Emission: off by default. Any emission the file has is turned off, so objects show their plain colours.
+//     Optional (Glow From Texture): bright, saturated pixels that stand out from their surroundings (neon tubes,
+//     screens, signs) become an emission map, so Bloom makes them glow. It can also catch parts that should not glow
+//     (a chair's bright fabric), which is why it is off by default.
+//  4) Glow lights (only with Glow From Texture): a small shadowless point light in the average glow colour.
 //
 // The material copies and textures made here are returned so the caller can destroy them with the template.
 
@@ -33,8 +34,11 @@ public class GeneratedLookSettings
     [Tooltip("At most this many times brighter")]
     [Range(1f, 4f)] public float maxBrighten = 2f;
 
-    [Tooltip("Make bright, saturated details of the colour texture glow (emission + Bloom)")]
-    public bool neonGlow = true;
+    [Tooltip("Turn off any emission the object's file has, so it shows plain colours (unless Glow From Texture is on)")]
+    public bool clearEmission = true;
+    [Tooltip("Make bright, saturated details of the colour texture glow (emission + Bloom). Off by default: it can " +
+             "also light up parts that should not glow.")]
+    public bool glowFromTexture = false;
     [Tooltip("Emission strength in linear units (the scene's Bloom starts at about 1.1)")]
     public float glowIntensity = 3f;
     [Tooltip("Pixels darker than this never glow (0..1)")]
@@ -46,8 +50,8 @@ public class GeneratedLookSettings
     [Tooltip("No glow when less than this part of the texture would glow (avoids a few stray pixels)")]
     [Range(0f, 0.1f)] public float glowMinCoverage = 0.003f;
 
-    [Tooltip("Add a small point light in the glow colour to glowing objects")]
-    public bool glowLight = true;
+    [Tooltip("Add a small point light in the glow colour to glowing objects (Glow From Texture)")]
+    public bool glowLights = false;
     public float glowLightIntensity = 1.5f;
     [Tooltip("Range of the glow light (m)")]
     public float glowLightRange = 2.5f;
@@ -71,7 +75,7 @@ public static class GeneratedLook
         summary = "";
         if (root == null || s == null) return made;
         var copies = new Dictionary<Material, Material>();
-        int metal = 0, brightened = 0, glowing = 0;
+        int metal = 0, brightened = 0, glowing = 0, unlit = 0;
         Color glowSum = Color.black;
         float glowCoverage = 0f;
         float maxGain = 1f;
@@ -91,9 +95,10 @@ public static class GeneratedLook
                     copies[src] = m;
 
                     if (s.fixMetallic && !HasTexture(m, MetalMaps) && SetFloat(m, Metallics, 0f)) metal++;
+                    if (s.clearEmission && !s.glowFromTexture && ClearEmission(m)) unlit++;
 
                     Texture baseMap = GetTexture(m, BaseMaps);
-                    if (baseMap != null && (s.brighten || s.neonGlow))
+                    if (baseMap != null && (s.brighten || s.glowFromTexture))
                     {
                         Color32[] px;
                         int w, h;
@@ -104,7 +109,7 @@ public static class GeneratedLook
                                 float gain = Mathf.Clamp(s.targetBrightness / Mathf.Max(0.02f, Percentile90(px)), 1f, s.maxBrighten);
                                 if (gain > 1.02f && ScaleColor(m, BaseColors, gain)) { brightened++; maxGain = Mathf.Max(maxGain, gain); }
                             }
-                            if (s.neonGlow)
+                            if (s.glowFromTexture)
                             {
                                 Texture2D glow;
                                 float coverage;
@@ -134,7 +139,8 @@ public static class GeneratedLook
         if (metal > 0) notes.Add("metallic 0 on " + metal + " material(s)");
         if (brightened > 0) notes.Add("colour raised up to x" + maxGain.ToString("0.0"));
         if (glowing > 0) notes.Add("neon glow on " + (glowCoverage * 100f).ToString("0.0") + "% of the texture");
-        if (glowing > 0 && s.glowLight && glowCoverage > 0f)
+        if (unlit > 0) notes.Add("emission off on " + unlit + " material(s)");
+        if (glowing > 0 && s.glowLights && glowCoverage > 0f)
         {
             Light light = AddGlowLight(root, glowSum / glowCoverage, glowCoverage, s);   // part of the template
             if (light != null) notes.Add("glow light " + ColorUtility.ToHtmlStringRGB(light.color));
@@ -291,6 +297,25 @@ public static class GeneratedLook
             return true;
         }
         return false;
+    }
+
+    // true when the material had emission (a map, or a colour that is not black)
+    static bool ClearEmission(Material m)
+    {
+        bool had = false;
+        foreach (var n in EmissionMaps)
+            if (m.HasProperty(n) && m.GetTexture(n) != null) { m.SetTexture(n, null); had = true; }
+        foreach (var n in EmissionColors)
+        {
+            if (!m.HasProperty(n)) continue;
+            Color c = m.GetColor(n);
+            if (c.r > 0.001f || c.g > 0.001f || c.b > 0.001f) had = true;
+            m.SetColor(n, Color.black);
+        }
+        m.DisableKeyword("_EMISSIVE");
+        m.DisableKeyword("_EMISSION");
+        m.globalIlluminationFlags |= MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+        return had;
     }
 
     static bool SetEmission(Material m, Texture2D map, float intensity)

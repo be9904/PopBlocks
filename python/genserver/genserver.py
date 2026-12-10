@@ -207,7 +207,7 @@ class Job:
             done = sum(o["status"] in ("done", "error") for o in objs)
             end = self.finished or time.time()
             return {"job_id": self.id, "request_id": self.req.get("request_id"), "run": self.req.get("run_name"),
-                    "status": self.status,
+                    "status": self.status, "engine": self.req.get("engine"),
                     "mode": self.req["mode"], "prompt": self.req["prompt"],
                     "title": self.title, "env": self.env, "scene_description": getattr(self, "scene_description", None),
                     "cell_size": self.req["cell_size"], "max_height": self.req["max_height"],
@@ -305,6 +305,12 @@ class Server:
             return None
         return self.load_json(os.path.join(self.plans_dir, pipeline.plan_key(job.req["prompt"], job.req) + ".json"))
 
+    def engine(self, mode):
+        """What makes the 3D objects in this mode, as Unity labels the scene."""
+        if mode in ("photoreal", "layout"):
+            return "TRELLIS.2" if os.path.basename(self.trellis_script) == "run_trellis2.py" else "TRELLIS"
+        return {"claude": "Claude shapes", "mock": "mock", "mock_glb": "mock"}.get(mode, mode)
+
     # -------- modes
     def modes(self):
         ok, why = self.client.available()
@@ -334,6 +340,7 @@ class Server:
         if req["mode"] == "layout":   # how blocks are drawn for FLUX: flat squares (default) or cubes
             req["layout_marker"] = str(body.get("layout_marker") or self.a.layout_marker)
         req["plan_mode"] = self.a.plan   # list (object list from the prompt first) or roles (from the blocks' roles)
+        req["engine"] = self.engine(req["mode"])   # shown in Unity next to the scene: TRELLIS / TRELLIS.2 / ...
         req["list_model"] = self.a.list_model or None   # Claude model for the object list
         types = derive_types(req)
         if not types:
@@ -482,7 +489,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "server": "PopBlocks genserver", "protocol": 1,
                                     "default_mode": "mock" if s.a.mock else s.a.default_mode,
                                     "modes": s.modes(), "model": s.client.model,
-                                    "claude_backend": s.client.backend, "queue": s.queue.qsize()})
+                                    "claude_backend": s.client.backend, "queue": s.queue.qsize(),
+                                    "engine": s.engine("layout")})
         if path == "/jobs":
             with s.jobs_lock:
                 ids = s.order[-20:][::-1]

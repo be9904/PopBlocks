@@ -175,7 +175,7 @@ public class BoardStatusHud : MonoBehaviour
         }
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off   T: virtual board");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off   I: stronger lights on/off   T: virtual board");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;

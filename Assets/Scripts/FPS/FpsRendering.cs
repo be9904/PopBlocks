@@ -15,6 +15,9 @@
 //     where objects meet the floor; the renderer now uses 12 samples (smoother). Ambient Occlusion off = no SSAO in
 //     this scene. In debug mode (L) the O key turns it on and off to compare. The renderer asset is put back to how it
 //     was when the scene ends.
+//  5) Lighting: the scene's lights are Light Scale times brighter and the ambient light Ambient Scale times brighter
+//     while the scene plays (the scene keeps its own values; Play mode changes are undone when it ends). In debug mode
+//     (L) the I key switches between these and the scene's own values to compare.
 //
 // FirstPersonController adds this component by itself (autoAddFpsRendering). Every step is logged ([Rendering] ...).
 
@@ -53,6 +56,14 @@ public class FpsRendering : MonoBehaviour
     [Tooltip("In debug mode (L), the O key turns SSAO on and off")]
     public bool ssaoKey = true;
 
+    [Header("Lighting")]
+    [Tooltip("The scene's lights (sun, spot lights ...) are this many times brighter while the scene plays")]
+    [Range(0.5f, 3f)] public float lightScale = 1.6f;
+    [Tooltip("The ambient light (Lighting > Environment colours or intensity) is this many times brighter")]
+    [Range(0.5f, 3f)] public float ambientScale = 1.3f;
+    [Tooltip("In debug mode (L), the I key switches between these and the scene's own light values")]
+    public bool lightKey = true;
+
     RenderPipelineAsset previous;
     bool switched;
     float refreshAt = -1f;
@@ -62,6 +73,10 @@ public class FpsRendering : MonoBehaviour
     BlockBoardSpawner spawner;
     object ssao;              // the renderer's ScreenSpaceAmbientOcclusion feature (found by reflection)
     bool ssaoWasActive, ssaoChanged;
+    readonly System.Collections.Generic.Dictionary<Light, float> lightBase = new System.Collections.Generic.Dictionary<Light, float>();
+    Color ambientSky, ambientEquator, ambientGround;
+    float ambientIntensity;
+    bool lightsScaled, lightsSaved;
 
     void Awake()
     {
@@ -94,6 +109,7 @@ public class FpsRendering : MonoBehaviour
             switched = false;
         }
         if (ssao != null && ssaoChanged) SetFeatureActive(ssao, ssaoWasActive);   // the asset keeps its own setting
+        if (lightsScaled) ScaleLights(false);
         Unhook();
     }
 
@@ -112,6 +128,8 @@ public class FpsRendering : MonoBehaviour
         SetUpSsao();
         yield return null;   // the room builds itself in its Start
         yield return null;
+        SaveLights();
+        ScaleLights(true);
         SetUpProbe();
         RefreshSoon(0f);
     }
@@ -125,6 +143,11 @@ public class FpsRendering : MonoBehaviour
             ambientOcclusion = !ambientOcclusion;
             ApplySsao();
         }
+        if (lightKey && lightsSaved && DebugMode.On && !PromptBar.IsTyping && k != null && k.iKey.wasPressedThisFrame)
+        {
+            ScaleLights(!lightsScaled);
+            RefreshSoon(0f);
+        }
 #endif
         if (gen == null) Hook();   // the GenerationClient may be added during Play
         if (refreshAt >= 0f && Time.unscaledTime >= refreshAt)
@@ -132,6 +155,40 @@ public class FpsRendering : MonoBehaviour
             refreshAt = -1f;
             if (reflectionProbe != null && reflectionProbe.isActiveAndEnabled) reflectionProbe.RenderProbe();
         }
+    }
+
+    // the scene's own light values, before scaling (lights added later, e.g. generated objects', are not touched)
+    void SaveLights()
+    {
+        lightBase.Clear();
+        foreach (Light l in FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            if (l != null) lightBase[l] = l.intensity;
+        ambientSky = RenderSettings.ambientSkyColor;
+        ambientEquator = RenderSettings.ambientEquatorColor;
+        ambientGround = RenderSettings.ambientGroundColor;
+        ambientIntensity = RenderSettings.ambientIntensity;
+        lightsSaved = true;
+    }
+
+    // on: the scene's lights x lightScale, ambient x ambientScale; off: the scene's own values
+    void ScaleLights(bool on)
+    {
+        if (!lightsSaved) return;
+        float k = on ? lightScale : 1f, a = on ? ambientScale : 1f;
+        int n = 0;
+        foreach (var kv in lightBase)
+            if (kv.Key != null) { kv.Key.intensity = kv.Value * k; n++; }
+        if (RenderSettings.ambientMode == AmbientMode.Skybox) RenderSettings.ambientIntensity = ambientIntensity * a;
+        else
+        {
+            RenderSettings.ambientSkyColor = ambientSky * a;
+            RenderSettings.ambientEquatorColor = ambientEquator * a;
+            RenderSettings.ambientGroundColor = ambientGround * a;
+        }
+        lightsScaled = on;
+        Debug.Log(on ? "[Rendering] lights x" + lightScale.ToString("0.##") + " (" + n + " lights), ambient x" +
+                       ambientScale.ToString("0.##") + " (" + RenderSettings.ambientMode + ")"
+                     : "[Rendering] lights and ambient: the scene's own values");
     }
 
     void SetUpProbe()

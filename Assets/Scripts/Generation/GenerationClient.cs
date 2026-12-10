@@ -19,7 +19,11 @@
 // Mesh objects (.glb / .fbx) get GeneratedLook: metallic 0, brighter colour from dark photos, neon glow (see that file).
 // Saved runs: every .glb / .fbx kept in Assets/Generated/Runs/<run>/ can be shown again without the server:
 // mock mode loads Mock Run Folder, and in Play mode right-click this component > Load saved run... picks any run
-// (LoadSavedRun). Each saved object gets <message id>_<block>_info.json next to it (label, real height).
+// (LoadSavedRun). Each saved object gets <message id>_<block>_info.json next to it (label, real height), and each
+// finished prompt <message id>_scene.json (prompt text, TRELLIS / TRELLIS.2, colours, objects): SavedScenes() lists
+// them by prompt text and LoadSavedScene shows one again (PromptQueuePanel > Saved scenes).
+// Prompts queue up: Generate / Enqueue add them to Queue and they run one after the other, each with the server
+// address and mode that were set when it was queued (so two servers, e.g. TRELLIS and TRELLIS.2, can take turns).
 // Only one job runs at a time; a new prompt replaces the old one.
 
 using System;
@@ -27,6 +31,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using UnityEngine;
 using UnityEngine.Networking;
 using UnityEngine.Serialization;
@@ -53,6 +58,27 @@ public class GenerationClient : MonoBehaviour
         public string id, role, status, stage, kind, label, error;
         public string messageId;   // the request that makes this object (see GeneratedObjectInfo)
         public bool cached;
+        public string assetPath;   // the saved .glb / .fbx in the project (Editor), for the scene record
+        public float heightM;
+    }
+
+    /// <summary>One prompt in the queue. state: Waiting, Generating, Done, Failed or Stopped.</summary>
+    [Serializable]
+    public class QueuedPrompt
+    {
+        public string prompt, messageId, serverUrl, engine = "", state = "Waiting", error;
+        public Mode mode;
+        public int ready, total;
+        public SavedScene scene;   // set: show this saved scene again instead of generating
+        public SavedScene saved;   // where its objects are saved (Done), to show it again
+    }
+
+    /// <summary>A scene saved in the project (a message in Assets/Generated/Runs/&lt;run&gt;), listed by its prompt text.</summary>
+    [Serializable]
+    public class SavedScene
+    {
+        public string prompt, engine, messageId, folder, when, title;
+        public string floor = "", wall = "";   // "#rrggbb" or ""
     }
 
     [Header("Server (python/genserver/genserver.py)")]
@@ -158,6 +184,24 @@ public class GenerationClient : MonoBehaviour
     public Color? WallColor { get; private set; }
     public string LastJobId { get; private set; }
     public List<ObjectInfo> Objects { get { return objects; } }
+    /// <summary>What makes the current scene's objects, as the server says: TRELLIS, TRELLIS.2, mock ...</summary>
+    public string CurrentEngine { get; private set; }
+    /// <summary>All prompts of this Play session, in order (the queue and its history).</summary>
+    public List<QueuedPrompt> Queue { get { return queue; } }
+    /// <summary>The prompt being generated or shown now, or null.</summary>
+    public QueuedPrompt CurrentEntry { get { return current; } }
+
+    /// <summary>The prompt whose objects are shown (running, or the last one that ended), or null.</summary>
+    public QueuedPrompt ShownEntry { get { return current ?? (string.IsNullOrEmpty(CurrentPrompt) ? null : lastEnded); } }
+
+    readonly List<QueuedPrompt> queue = new List<QueuedPrompt>();
+    QueuedPrompt current, lastEnded;
+    readonly Dictionary<string, string> engineOfServer = new Dictionary<string, string>();   // url -> /health engine
+    readonly HashSet<string> probing = new HashSet<string>();
+    Mode activeMode;          // mode and server of the prompt that is running (set when it was queued)
+    string activeBaseUrl;
+    List<SavedScene> savedScenes;
+    bool savedScenesDirty = true;
 
     readonly Dictionary<string, GameObject> templates = new Dictionary<string, GameObject>();
     readonly Dictionary<GameObject, List<UnityEngine.Object>> lookAssets = new Dictionary<GameObject, List<UnityEngine.Object>>();
@@ -172,6 +216,9 @@ public class GenerationClient : MonoBehaviour
 
     /// <summary>serverUrl cleaned up: "127.0.0.1:64123" → "http://127.0.0.1:64123", no trailing slash.</summary>
     public string ServerBaseUrl { get { return NormalizeUrl(serverUrl); } }
+
+    // the server of the prompt that is running (its Server Url when it was queued)
+    string JobBaseUrl { get { return string.IsNullOrEmpty(activeBaseUrl) ? ServerBaseUrl : activeBaseUrl; } }
 
     public static string NormalizeUrl(string url)
     {
@@ -292,26 +339,161 @@ public class GenerationClient : MonoBehaviour
 
     // ------------------------------------------------------------ public API
 
-    /// <summary>Generate objects for every block type on the board (plus 'roles' if includeAllRoles).</summary>
+    /// <summary>Queues a prompt (see Enqueue): objects for every block type on the board when it starts.</summary>
     public void Generate(string prompt)
     {
-        if (string.IsNullOrEmpty(prompt)) return;
-        CurrentPrompt = prompt.Trim();
+        Enqueue(prompt);
+    }
+
+    /// <summary>Adds a prompt to the queue. Prompts run one after the other, each with the Server Url and Mode set
+    /// now; the board is read when it starts.</summary>
+    public QueuedPrompt Enqueue(string prompt)
+    {
+        if (string.IsNullOrEmpty(prompt) || prompt.Trim().Length == 0) return null;
+        var q = new QueuedPrompt { prompt = prompt.Trim(), serverUrl = serverUrl, mode = mode };
+        return AddToQueue(q);
+    }
+
+    /// <summary>Queues showing a saved scene again (from SavedScenes).</summary>
+    public QueuedPrompt LoadSavedScene(SavedScene scene)
+    {
+        if (scene == null || string.IsNullOrEmpty(scene.folder)) return null;
+        var q = new QueuedPrompt { prompt = scene.prompt, serverUrl = serverUrl, mode = Mode.mock, engine = scene.engine ?? "", scene = scene };
+        return AddToQueue(q);
+    }
+
+    /// <summary>Takes a prompt that has not started out of the queue.</summary>
+    public void RemoveFromQueue(QueuedPrompt q)
+    {
+        if (q != null && q.state == "Waiting") queue.Remove(q);
+    }
+
+    /// <summary>Label for a queue entry: TRELLIS, TRELLIS.2, mock, saved ... ("" while not known yet).</summary>
+    public string EngineOf(QueuedPrompt q)
+    {
+        if (q == null) return "";
+        if (!string.IsNullOrEmpty(q.engine)) return q.engine;
+        if (q.scene != null) return "saved";
+        if (q.mode == Mode.mock || q.mode == Mode.mock_glb) return "mock";
+        if (q.mode == Mode.claude) return "Claude shapes";
+        string e;
+        return engineOfServer.TryGetValue(NormalizeUrl(q.serverUrl), out e) ? e : "";
+    }
+
+    // which engine a server uses (its /health "engine"), so waiting prompts show TRELLIS or TRELLIS.2
+    IEnumerator ProbeEngine(string baseUrl)
+    {
+        probing.Add(baseUrl);
+        using (var req = UnityWebRequest.Get(baseUrl + "/health"))
+        {
+            req.timeout = 5;
+            string sendError;
+            var op = Send(req, out sendError);
+            if (op != null)
+            {
+                yield return op;
+                if (req.result == UnityWebRequest.Result.Success)
+                {
+                    string engine = null;
+                    try { engine = PopJson.Str(PopJson.Parse(req.downloadHandler.text), "engine", ""); }
+                    catch (Exception) { engine = null; }
+                    if (!string.IsNullOrEmpty(engine)) engineOfServer[baseUrl] = engine;
+                }
+            }
+        }
+        probing.Remove(baseUrl);
+    }
+
+    QueuedPrompt AddToQueue(QueuedPrompt q)
+    {
+        queue.Add(q);
+        if (q.scene == null && (q.mode == Mode.layout || q.mode == Mode.photoreal))
+        {
+            string url = NormalizeUrl(q.serverUrl);
+            if (!string.IsNullOrEmpty(url) && !engineOfServer.ContainsKey(url) && !probing.Contains(url) && Application.isPlaying)
+                StartCoroutine(ProbeEngine(url));
+        }
+        int ahead = -1;
+        foreach (var x in queue) if (x.state == "Waiting" || x.state == "Generating") ahead++;
+        if (logServerMessages)
+            Debug.Log("[Generation] queued " + (q.scene != null ? "saved scene " : "") + "\"" + q.prompt + "\"" +
+                      (ahead > 0 ? " (" + ahead + " before it)" : ""));
+        if (running == null && current == null) StartNext();
+        return q;
+    }
+
+    void Update()
+    {
+        if (current != null)
+        {
+            int ready = 0;
+            foreach (var o in objects) if (o.status == "loaded") ready++;
+            current.ready = ready;
+            current.total = objects.Count;
+            if (running == null && waitingTypes.Count == 0 && current.state == "Generating")   // ended without a result
+                EndEntry(objects.Count > 0 && ready > 0 ? "Done" : "Failed", ready > 0 ? null : Status);
+        }
+        if (current == null && running == null && waitingTypes.Count == 0) StartNext();
+    }
+
+    void StartNext()
+    {
+        foreach (var q in queue)
+            if (q.state == "Waiting") { StartPrompt(q); return; }
+    }
+
+    void StartPrompt(QueuedPrompt q)
+    {
+        current = q;
+        q.state = "Generating";
+        activeMode = q.mode;
+        activeBaseUrl = NormalizeUrl(string.IsNullOrEmpty(q.serverUrl) ? serverUrl : q.serverUrl);
+        CurrentPrompt = q.prompt;
         CurrentMessageId = NewMessageId();
+        q.messageId = CurrentMessageId;
+        CurrentEngine = q.engine ?? "";
+        Title = null;
+        currentRun = null;   // set by the server's answer
         followUps = 0;
         styleJobId = null;
         waitingTypes.Clear();
         if (spawner != null) spawner.RegisterBoard();   // the blocks on the board now are this scene's blocks
+        if (q.scene != null)
+        {
+            StartSavedRun(q.scene.folder, null, q.scene);   // a saved scene again, no server
+            return;
+        }
         var ids = new List<string>();
         foreach (var e in BoardBlocks()) if (!ids.Contains(e.id)) ids.Add(e.id);
         if (includeAllRoles || ids.Count == 0)
             foreach (var r in roles) if (r != null && !string.IsNullOrEmpty(r.id) && !ids.Contains(r.id)) ids.Add(r.id);
-        if (mode == Mode.mock && !string.IsNullOrEmpty(mockRunFolder))
+        if (activeMode == Mode.mock && !string.IsNullOrEmpty(mockRunFolder))
         {
-            StartSavedRun(mockRunFolder, ids);   // mock: the objects of a saved run, no server
+            q.saved = new SavedScene { folder = AssetFolder(mockRunFolder), prompt = q.prompt, engine = "" };
+            StartSavedRun(mockRunFolder, ids, null);   // mock: the objects of a saved run, no server
             return;
         }
         StartJob(ids, false);
+    }
+
+    // the running prompt ended: Done, Failed or Stopped
+    void EndEntry(string state, string error)
+    {
+        if (current == null) return;
+        var q = current;
+        current = null;
+        lastEnded = q;
+        int ready = 0;
+        foreach (var o in objects) if (o.status == "loaded") ready++;
+        q.ready = ready;
+        q.total = objects.Count;
+        if (state == "Done" && ready == 0 && q.total > 0) { state = "Failed"; error = error ?? "no object could be loaded"; }
+        q.state = state;
+        q.error = error;
+        if (q.scene != null) q.saved = q.scene;
+        if (state == "Done" && q.scene == null) WriteSceneRecord(q);
+        if (q.saved != null && string.IsNullOrEmpty(q.saved.engine)) q.saved.engine = q.engine;
+        savedScenesDirty = true;
     }
 
     // ------------------------------------------------------------ saved runs
@@ -325,15 +507,7 @@ public class GenerationClient : MonoBehaviour
     {
         if (string.IsNullOrEmpty(folder)) return;
         folder = AssetFolder(folder);
-        CurrentPrompt = "saved run: " + Path.GetFileName(folder);
-        CurrentMessageId = NewMessageId();
-        followUps = 0;
-        styleJobId = null;
-        waitingTypes.Clear();
-        if (spawner != null) spawner.RegisterBoard();
-        var ids = new List<string>(SavedRunFiles(folder).Keys);
-        ids.Sort();
-        StartSavedRun(folder, ids);
+        LoadSavedScene(new SavedScene { folder = folder, prompt = PromptFromRun(Path.GetFileName(folder)), engine = "" });
     }
 
     [ContextMenu("Load saved run...")]
@@ -347,25 +521,36 @@ public class GenerationClient : MonoBehaviour
 #endif
     }
 
-    void StartSavedRun(string folder, List<string> ids)
+    void StartSavedRun(string folder, List<string> ids, SavedScene scene)
     {
         CancelRunning();
         folder = AssetFolder(folder);
+        string only = scene != null ? scene.messageId : null;   // null = the newest file of each block type
+        if (ids == null)
+        {
+            ids = new List<string>(SavedRunFiles(folder, only).Keys);
+            ids.Sort();
+        }
         currentRequestId = CurrentMessageId;
         objects.Clear();
         foreach (var id in ids) objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending", messageId = currentRequestId });
-        running = StartCoroutine(LoadRun(folder, ids, generation));
+        if (scene != null)
+        {
+            Title = string.IsNullOrEmpty(scene.title) ? scene.prompt : scene.title;
+            SetSceneColors(ParseHex(scene.floor), ParseHex(scene.wall));
+        }
+        running = StartCoroutine(LoadRun(folder, ids, generation, only));
     }
 
-    IEnumerator LoadRun(string folder, List<string> ids, int gen)
+    IEnumerator LoadRun(string folder, List<string> ids, int gen, string only)
     {
         string run = Path.GetFileName(folder);
-        Title = run;
+        if (string.IsNullOrEmpty(Title)) Title = run;
         Status = "loading the saved run " + run;
-        if (logServerMessages) Debug.Log("[Generation] loading saved objects from " + folder + " (no server)");
+        if (logServerMessages) Debug.Log("[Generation] loading saved objects from " + folder + (only != null ? " (message " + only + ")" : "") + " (no server)");
         if (Started != null) Started(CurrentPrompt);
         Dictionary<string, string> messageOf;
-        var files = SavedRunFiles(folder, out messageOf);
+        var files = SavedRunFiles(folder, out messageOf, only);
         if (files.Count == 0)
         {
             Fail("no .glb / .fbx in " + folder + " (Generation Client > Mock Run Folder, or Load saved run...)", gen);
@@ -420,6 +605,13 @@ public class GenerationClient : MonoBehaviour
             var template = GlbObjectLoader.WrapAndFit(model, "Saved_" + info.messageId + "_" + id + "_" + label, templateRoot,
                                                       CellSize, maxHeight, glbFill, fbx ? fbxYawDegrees : glbYawDegrees,
                                                       height > 0f ? height : savedDefaultHeight);
+            info.assetPath = path;
+            info.heightM = height;
+            if (string.IsNullOrEmpty(CurrentEngine))
+            {
+                CurrentEngine = EngineOfFile(Path.Combine(ProjectRoot(), path));
+                if (current != null) current.engine = CurrentEngine;
+            }
             InstallTemplate(info, template, prompt, fbx ? "fbx" : "glb", path, path, "saved run");
             loaded++;
             Status = "loading the saved run " + run + ": " + loaded + " / " + ids.Count;
@@ -427,18 +619,21 @@ public class GenerationClient : MonoBehaviour
         }
         Status = "done: saved run " + run + " (" + loaded + " / " + ids.Count + ")";
         if (logServerMessages) Debug.Log("[Generation] " + Status);
+        EndEntry(loaded > 0 ? "Done" : "Failed", loaded > 0 ? null : "nothing loaded from " + run);
         if (Finished != null) Finished("saved run");
         running = null;
     }
 
     /// <summary>Block id -> newest saved .glb / .fbx in the folder (files are named &lt;message id&gt;_&lt;block&gt;.glb).</summary>
-    public static Dictionary<string, string> SavedRunFiles(string folder)
+    public static Dictionary<string, string> SavedRunFiles(string folder, string onlyMessage = null)
     {
         Dictionary<string, string> messageOf;
-        return SavedRunFiles(folder, out messageOf);
+        return SavedRunFiles(folder, out messageOf, onlyMessage);
     }
 
-    static Dictionary<string, string> SavedRunFiles(string folder, out Dictionary<string, string> messageOf)
+    // onlyMessage: just that message's files (and its follow-ups, <message id>-1 ...)
+    static Dictionary<string, string> SavedRunFiles(string folder, out Dictionary<string, string> messageOf,
+                                                    string onlyMessage = null)
     {
         var best = new Dictionary<string, string>();
         messageOf = new Dictionary<string, string>();
@@ -453,6 +648,7 @@ public class GenerationClient : MonoBehaviour
             int cut = stem.IndexOf('_');
             if (cut <= 0 || cut == stem.Length - 1) continue;
             string msg = stem.Substring(0, cut), id = stem.Substring(cut + 1);
+            if (!string.IsNullOrEmpty(onlyMessage) && msg != onlyMessage && !msg.StartsWith(onlyMessage + "-")) continue;
             string had;
             if (messageOf.TryGetValue(id, out had) && string.CompareOrdinal(msg, had) <= 0) continue;   // keep the newest
             best[id] = folder + "/" + Path.GetFileName(f);
@@ -505,7 +701,8 @@ public class GenerationClient : MonoBehaviour
             var d = new Dictionary<string, object>
             {
                 { "block", info.id }, { "label", info.label ?? "" }, { "prompt", objectPrompt ?? "" }, { "height_m", height },
-                { "message_id", info.messageId ?? "" }, { "scene_prompt", prompt ?? "" }, { "mode", mode.ToString() },
+                { "message_id", info.messageId ?? "" }, { "scene_prompt", prompt ?? "" }, { "mode", activeMode.ToString() },
+                { "engine", CurrentEngine ?? "" },
                 { "file", Path.GetFileName(assetPath) },
             };
             File.WriteAllText(side, PopJson.Serialize(d));
@@ -515,6 +712,156 @@ public class GenerationClient : MonoBehaviour
 #endif
         }
         catch (Exception e) { Debug.LogWarning("[Generation] could not write the info next to " + assetPath + ": " + e.Message); }
+    }
+
+    // ------------------------------------------------------------ saved scenes (by prompt text)
+
+    /// <summary>Scenes saved in the project, newest first: one per finished prompt (its _scene.json), and one per
+    /// message in older run folders (prompt text from the folder name). Cached; refreshed after each prompt.</summary>
+    public List<SavedScene> SavedScenes(bool refresh = false)
+    {
+        if (savedScenes == null || refresh || savedScenesDirty)
+        {
+            savedScenesDirty = false;
+            savedScenes = ScanSavedScenes(SaveRoot());
+        }
+        return savedScenes;
+    }
+
+    static List<SavedScene> ScanSavedScenes(string root)
+    {
+        var list = new List<SavedScene>();
+        string full = Path.Combine(ProjectRoot(), root);
+        if (!Directory.Exists(full)) return list;
+        foreach (string dir in Directory.GetDirectories(full))
+        {
+            string folder = root + "/" + Path.GetFileName(dir);
+            var recorded = new HashSet<string>();
+            foreach (string f in Directory.GetFiles(dir, "*_scene.json"))
+            {
+                try
+                {
+                    object o = PopJson.Parse(File.ReadAllText(f));
+                    var sc = new SavedScene
+                    {
+                        prompt = PopJson.Str(o, "prompt", ""), engine = PopJson.Str(o, "engine", ""),
+                        messageId = PopJson.Str(o, "message_id", ""), title = PopJson.Str(o, "title", ""),
+                        floor = PopJson.Str(o, "floor", ""), wall = PopJson.Str(o, "wall", ""), folder = folder,
+                    };
+                    sc.when = WhenOf(sc.messageId);
+                    list.Add(sc);
+                    recorded.Add(sc.messageId);
+                }
+                catch (Exception e) { Debug.LogWarning("[Generation] could not read " + f + ": " + e.Message); }
+            }
+            var older = new Dictionary<string, string>();   // message id -> engine (runs without _scene.json)
+            foreach (string f in Directory.GetFiles(dir))
+            {
+                string ext = Path.GetExtension(f).ToLowerInvariant();
+                if (ext != ".glb" && ext != ".fbx") continue;
+                string stem = Path.GetFileNameWithoutExtension(f);
+                int cut = stem.IndexOf('_');
+                if (cut <= 0) continue;
+                string msg = BaseMessage(stem.Substring(0, cut)), had;
+                if (recorded.Contains(msg) || (older.TryGetValue(msg, out had) && had != "")) continue;
+                older[msg] = EngineOfFile(f);   // "" (an .fbx, or cannot tell): the next file of the message may tell
+            }
+            foreach (var kv in older)
+                list.Add(new SavedScene { prompt = PromptFromRun(Path.GetFileName(dir)), engine = kv.Value,
+                                          messageId = kv.Key, folder = folder, when = WhenOf(kv.Key) });
+        }
+        list.Sort((a, b) => string.CompareOrdinal(b.messageId ?? "", a.messageId ?? ""));
+        return list;
+    }
+
+    // <run folder>/<message id>_scene.json: what a finished prompt made (Editor, objects saved in the project)
+    void WriteSceneRecord(QueuedPrompt q)
+    {
+#if UNITY_EDITOR
+        if (!saveInProject || string.IsNullOrEmpty(currentRun) || string.IsNullOrEmpty(q.messageId)) return;
+        var objs = new Dictionary<string, object>();
+        foreach (var o in objects)
+            if (o.status == "loaded" && !string.IsNullOrEmpty(o.assetPath))
+                objs[o.id] = new Dictionary<string, object> { { "file", Path.GetFileName(o.assetPath) }, { "label", o.label ?? "" }, { "height_m", o.heightM } };
+        if (objs.Count == 0) return;
+        try
+        {
+            string folder = SaveRoot() + "/" + SafeName(currentRun);
+            string name = q.messageId + "_scene.json";
+            var d = new Dictionary<string, object>
+            {
+                { "prompt", q.prompt }, { "message_id", q.messageId }, { "mode", q.mode.ToString() }, { "engine", q.engine ?? "" },
+                { "title", Title ?? "" }, { "server", q.serverUrl ?? "" }, { "saved_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") },
+                { "floor", FloorColor.HasValue ? "#" + ColorUtility.ToHtmlStringRGB(FloorColor.Value) : "" },
+                { "wall", WallColor.HasValue ? "#" + ColorUtility.ToHtmlStringRGB(WallColor.Value) : "" },
+                { "objects", objs },
+            };
+            File.WriteAllText(Path.Combine(ProjectRoot(), folder, name), PopJson.Serialize(d));
+            AssetDatabase.ImportAsset(folder + "/" + name);
+            q.saved = new SavedScene { prompt = q.prompt, engine = q.engine, messageId = q.messageId, folder = folder,
+                                       title = Title ?? "", when = WhenOf(q.messageId),
+                                       floor = (string)d["floor"], wall = (string)d["wall"] };
+            if (logServerMessages) Debug.Log("[Generation] scene saved: " + folder + "/" + name);
+        }
+        catch (Exception e) { Debug.LogWarning("[Generation] could not save the scene record: " + e.Message); }
+#endif
+    }
+
+    // "p1210-144409-1" -> "p1210-144409": follow-ups belong to their prompt
+    static string BaseMessage(string msg)
+    {
+        var m = Regex.Match(msg ?? "", @"^(p\d{4}-\d{6}[a-z]?)");
+        return m.Success ? m.Groups[1].Value : msg;
+    }
+
+    // "p1210-144409" -> "12-10 14:44"
+    static string WhenOf(string msg)
+    {
+        var m = Regex.Match(msg ?? "", @"^p(\d{2})(\d{2})-(\d{2})(\d{2})");
+        return m.Success ? m.Groups[1].Value + "-" + m.Groups[2].Value + " " + m.Groups[3].Value + ":" + m.Groups[4].Value : "";
+    }
+
+    // "cozy-warm-book-cafe__8blocks-476c24" -> "cozy warm book cafe"
+    static string PromptFromRun(string run)
+    {
+        int cut = (run ?? "").IndexOf("__", StringComparison.Ordinal);
+        return (cut > 0 ? run.Substring(0, cut) : run ?? "").Replace('-', ' ');
+    }
+
+    /// <summary>TRELLIS.2 writes a metallic / roughness texture, TRELLIS v1 only a colour texture: a guess for files
+    /// saved without a scene record. "" when it cannot tell.</summary>
+    public static string EngineOfFile(string fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath) || !fullPath.EndsWith(".glb", StringComparison.OrdinalIgnoreCase)) return "";
+        try
+        {
+            using (var fs = File.OpenRead(fullPath))
+            using (var br = new BinaryReader(fs))
+            {
+                if (br.ReadUInt32() != 0x46546C67) return "";   // "glTF"
+                br.ReadUInt32();
+                br.ReadUInt32();
+                int len = (int)br.ReadUInt32();
+                br.ReadUInt32();
+                if (len <= 0 || len > 32 * 1024 * 1024) return "";
+                string json = Encoding.UTF8.GetString(br.ReadBytes(len));
+                return json.Contains("metallicRoughnessTexture") ? "TRELLIS.2" : "TRELLIS";
+            }
+        }
+        catch (Exception) { return ""; }
+    }
+
+    static Color? ParseHex(string hex)
+    {
+        Color c;
+        return !string.IsNullOrEmpty(hex) && ColorUtility.TryParseHtmlString(hex, out c) ? c : (Color?)null;
+    }
+
+    // saveFolder cleaned up, under Assets/
+    string SaveRoot()
+    {
+        string root = (saveFolder ?? "").Trim().Replace('\\', '/').TrimEnd('/');
+        return root == "Assets" || root.StartsWith("Assets/") ? root : "Assets/Generated/Runs";
     }
 
     static string ProjectRoot()
@@ -542,6 +889,8 @@ public class GenerationClient : MonoBehaviour
     public void ClearGenerated()
     {
         CancelRunning();
+        EndEntry("Stopped", "cleared");
+        foreach (var q in queue) if (q.state == "Waiting") q.state = "Stopped";
         if (spawner != null)
         {
             spawner.ClearGeneratedPrefabs();
@@ -633,7 +982,7 @@ public class GenerationClient : MonoBehaviour
         foreach (var id in ids) types.Add(new Dictionary<string, object> { { "id", id }, { "role", RoleOf(id) } });
         var body = new Dictionary<string, object>
         {
-            { "prompt", CurrentPrompt }, { "mode", mode.ToString() },
+            { "prompt", CurrentPrompt }, { "mode", activeMode.ToString() },
             { "rows", receiver != null && receiver.Rows > 0 ? receiver.Rows : 6 },
             { "cols", receiver != null && receiver.Cols > 0 ? receiver.Cols : 4 },
             { "cell_size", CellSize }, { "max_height", maxHeight },
@@ -649,9 +998,9 @@ public class GenerationClient : MonoBehaviour
         string prompt = CurrentPrompt;
         Status = "sending request";
         if (logServerMessages)
-            Debug.Log("[Generation] sending message " + currentRequestId + " to " + ServerBaseUrl + "/jobs (mode " + mode + "): " + prompt);
+            Debug.Log("[Generation] sending message " + currentRequestId + " to " + JobBaseUrl + "/jobs (mode " + activeMode + "): " + prompt);
         if (Started != null) Started(prompt);
-        string baseUrl = ServerBaseUrl;
+        string baseUrl = JobBaseUrl;
 
         string jobId = null;
         using (var req = new UnityWebRequest(baseUrl + "/jobs", "POST"))
@@ -677,6 +1026,7 @@ public class GenerationClient : MonoBehaviour
             }
             object accepted = PopJson.Parse(req.downloadHandler.text);
             jobId = PopJson.Str(accepted, "job_id");
+            NoteEngine(PopJson.Str(accepted, "engine", ""));
             currentRun = PopJson.Str(accepted, "run", "");
             string reply = PopJson.Str(accepted, "reply", "");
             if (string.IsNullOrEmpty(reply)) reply = "job " + jobId + " accepted";   // older genserver without "reply"
@@ -709,6 +1059,7 @@ public class GenerationClient : MonoBehaviour
             }
             if (job != null)
             {
+                NoteEngine(PopJson.Str(job, "engine", ""));
                 ApplyScene(job);
                 LogScenePictures(job, loggedPictures);
                 Status = PopJson.Str(job, "message", "");
@@ -729,6 +1080,7 @@ public class GenerationClient : MonoBehaviour
                 if (st == "done" || st == "error")
                 {
                     Status = st == "done" ? "done: " + (Title ?? prompt) : "failed: " + PopJson.Str(job, "error", "");
+                    EndEntry(st == "done" ? "Done" : "Failed", st == "done" ? null : PopJson.Str(job, "error", "job failed"));
                     if (st == "error" && Failed != null) Failed(PopJson.Str(job, "error", "job failed"));
                     if (Finished != null) Finished(jobId);
                     break;
@@ -782,10 +1134,25 @@ public class GenerationClient : MonoBehaviour
         if (PopJson.Has(env, "floor")) floor = GenShapeBuilder.ParseColor(PopJson.Str(env, "floor"));
         if (PopJson.Has(env, "wall")) wall = GenShapeBuilder.ParseColor(PopJson.Str(env, "wall"));
         if (SameColor(floor, FloorColor) && SameColor(wall, WallColor)) return;
-        FloorColor = floor;
-        WallColor = wall;
         if (logServerMessages)
             Debug.Log("[Generation] floor / wall colours: " + PopJson.Str(env, "floor", "-") + " / " + PopJson.Str(env, "wall", "-"));
+        SetSceneColors(floor, wall);
+    }
+
+    void NoteEngine(string engine)
+    {
+        if (string.IsNullOrEmpty(engine) || engine == CurrentEngine) return;
+        CurrentEngine = engine;
+        if (current != null) current.engine = engine;
+        if ((activeMode == Mode.layout || activeMode == Mode.photoreal) && !string.IsNullOrEmpty(activeBaseUrl))
+            engineOfServer[activeBaseUrl] = engine;
+    }
+
+    void SetSceneColors(Color? floor, Color? wall)
+    {
+        if (SameColor(floor, FloorColor) && SameColor(wall, WallColor)) return;
+        FloorColor = floor;
+        WallColor = wall;
         if (floorRenderer != null && FloorColor.HasValue)
         {
             var m = floorRenderer.material;   // instance, so the shared asset is not changed
@@ -918,7 +1285,9 @@ public class GenerationClient : MonoBehaviour
         }
         if (!string.IsNullOrEmpty(assetPath))   // label and real height, for LoadSavedRun later
             WriteSavedInfo(assetPath, info, prompt, PopJson.Str(o, "prompt", ""), (float)PopJson.Num(o, "height_m", 0));
-        InstallTemplate(info, template, prompt, kind, sourceFile, assetPath, mode.ToString());
+        info.assetPath = assetPath;
+        info.heightM = (float)PopJson.Num(o, "height_m", 0);
+        InstallTemplate(info, template, prompt, kind, sourceFile, assetPath, activeMode.ToString());
     }
 
     // the object becomes its block type's template: look, tag, spawner, events
@@ -1059,6 +1428,7 @@ public class GenerationClient : MonoBehaviour
             if (o.status == "pending" || o.status == "running") { o.status = "failed"; o.error = message; }
         Debug.LogWarning("[Generation] " + message);
         running = null;
+        EndEntry("Failed", message);
         if (Failed != null) Failed(message);
     }
 

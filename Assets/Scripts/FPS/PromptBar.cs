@@ -9,7 +9,11 @@
 // A prompt goes to BlockBoardReceiver.SubmitPrompt, so every listener gets it (PromptReceived).
 // GenerationClient listens there and asks python/genserver/genserver.py for one object per block type
 // on the board (all 8 types when the board is empty); finished objects replace the cubes on their cells.
-// The bar also shows the generation progress, also while it is closed.
+// The bar also shows the generation progress, also while it is closed. Normal mode shows three lines:
+//   Input: <prompt>   /   Generating 2 / 8 ready   /   Enter or click to type a prompt
+// Debug mode (L) shows the details instead (mode, message id, the object being made, the server's last message).
+// Prompts queue up: a new prompt waits until the one before it is done (PromptQueuePanel at the bottom right shows
+// the queue and the saved scenes; PromptBar adds it, see autoAddQueuePanel).
 //
 // If the scene has no GenerationClient, one is added with the pop-up roles of the final 8 blocks,
 // layout mode (FLUX photo of the space from the board layout + TRELLIS on the GPU server) and a 2.8 m height limit.
@@ -51,6 +55,8 @@ public class PromptBar : MonoBehaviour
     public bool autoAddGenerationClient = true;
     [Tooltip("Tallest object the AI may make (m), for an added GenerationClient")]
     public float maxHeight = 2.8f;
+    [Tooltip("Add the prompt queue / saved scenes panel (bottom right) when the scene has none")]
+    public bool autoAddQueuePanel = true;
 
     const string FieldName = "PopBlocksPromptField";
     const string ServerFieldName = "PopBlocksServerField";
@@ -86,6 +92,8 @@ public class PromptBar : MonoBehaviour
             client.maxHeight = maxHeight;
             client.roles = PopupRoles();
         }
+        if (client != null && autoAddQueuePanel && FindFirstObjectByType<PromptQueuePanel>() == null)
+            gameObject.AddComponent<PromptQueuePanel>();
         if (client != null) Debug.Log("[Prompt] generation server: " + client.ServerBaseUrl +
                                       "  (Inspector: Generation Client > Server Url)");
     }
@@ -214,13 +222,24 @@ public class PromptBar : MonoBehaviour
         SetupStyles();
         float w = Mathf.Min(900f, Screen.width - 40f);
         float x = (Screen.width - w) * 0.5f;
+        float right = Screen.width - 20f - PromptQueuePanel.ReservedWidth;   // keep clear of the queue panel
+        if (x + w > right)
+        {
+            x = Mathf.Max(20f, right - w);
+            w = Mathf.Max(200f, right - x);
+        }
 
         Event ev = Event.current;
         if (!open)
         {
-            string closedStatus = StatusLine();
-            string text = (closedStatus.Length > 0 ? closedStatus + "\n" : "") +
-                          "<b>Enter</b> or <b>click here</b>: type a prompt   (Esc frees the mouse)";
+            string text;
+            if (DebugMode.On)
+            {
+                string closedStatus = StatusLine();
+                text = (closedStatus.Length > 0 ? closedStatus + "\n" : "") +
+                       "<b>Enter</b> or <b>click here</b>: type a prompt   (Esc frees the mouse)";
+            }
+            else text = SimpleStatus() + "<b>Enter</b> or <b>click</b> to type a prompt";
             var content = new GUIContent(text);
             float h = hint.CalcHeight(content, w);
             Rect hintRect = new Rect(x, Screen.height - h - 16f, w, h);
@@ -297,9 +316,9 @@ public class PromptBar : MonoBehaviour
             GUILayout.Label("<color=#FFD24D>glTFast is not installed, so .glb objects cannot be shown. Package Manager > + > " +
                             "Add package by name > com.unity.cloud.gltfast</color>", small);
 
-        string status = StatusLine();
+        string status = DebugMode.On ? StatusLine() : SimpleStatus().TrimEnd('\n');
         if (status.Length > 0) GUILayout.Label(status, label);
-        if (history.Count > 0) GUILayout.Label("recent: " + string.Join("  |  ", history.ToArray()), small);
+        if (DebugMode.On && history.Count > 0) GUILayout.Label("recent: " + string.Join("  |  ", history.ToArray()), small);
 
         GUILayout.EndVertical();
         if (ev.type == EventType.Repaint)
@@ -319,7 +338,29 @@ public class PromptBar : MonoBehaviour
     // With the mouse captured (looking around) a click lands in the screen centre, not on the bar.
     static bool CursorIsLocked() { return Cursor.lockState == CursorLockMode.Locked; }
 
-    // "photoreal  'cozy book cafe'  running: 3 / 8 ready  (R4k7 shelf: trellis)"
+    // Normal mode: "Input: black and green gaming pc\nGenerating 2 / 8 ready\n" ("" before the first prompt)
+    string SimpleStatus()
+    {
+        if (client == null || string.IsNullOrEmpty(client.CurrentPrompt)) return "";
+        int total = client.Objects.Count, ready = 0;
+        foreach (var o in client.Objects) if (o.status == "loaded") ready++;
+        var q = client.ShownEntry;
+        string state = q != null ? q.state : client.IsBusy ? "Generating" : "Done";
+        if (state == "Generating" && q != null && q.scene != null) state = "Loading";
+        sb.Length = 0;
+        sb.Append("Input: ").Append(Shorten(client.CurrentPrompt, 90)).Append("\n");
+        sb.Append("<color=").Append(PromptQueuePanel.StateColor(state)).Append(">").Append(state).Append("</color> ");
+        sb.Append(ready).Append(" / ").Append(total).Append(" ready\n");
+        return sb.ToString();
+    }
+
+    static string Shorten(string text, int max)
+    {
+        text = (text ?? "").Replace('\n', ' ');
+        return text.Length <= max ? text : text.Substring(0, max - 3).TrimEnd() + "...";
+    }
+
+    // debug mode: "photoreal  'cozy book cafe'  running: 3 / 8 ready  (R4k7 shelf: trellis)"
     string StatusLine()
     {
         if (client == null || string.IsNullOrEmpty(client.CurrentPrompt)) return "";
@@ -333,7 +374,10 @@ public class PromptBar : MonoBehaviour
             else if (o.status == "running" && working == null)
                 working = o.id + " " + (string.IsNullOrEmpty(o.label) ? o.role : o.label) + (string.IsNullOrEmpty(o.stage) ? "" : ": " + o.stage);
         }
-        sb.Append(client.mode).Append("   \"").Append(client.CurrentPrompt).Append("\"");
+        var shown = client.ShownEntry;
+        sb.Append(shown != null ? shown.mode : client.mode).Append("   \"").Append(client.CurrentPrompt).Append("\"");
+        string engine = client.EngineOf(shown);
+        if (!string.IsNullOrEmpty(engine)) sb.Append("   ").Append(engine);
         if (!string.IsNullOrEmpty(client.CurrentMessageId)) sb.Append("   [").Append(client.CurrentMessageId).Append("]");
         sb.Append("   ");
         if (client.IsBusy) sb.Append("<color=#FFD24D>generating</color>  ");
