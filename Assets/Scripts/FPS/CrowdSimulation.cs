@@ -14,10 +14,14 @@
 //  - It is built for its own agent type (NavMesh.CreateSettings), so the radius fits the 0.8 m aisles.
 //  - Debug mode (L) shows the walkable NavMesh as a green overlay on the floor.
 //
-// Visitors come in at the Entrance Cell (R1C1), one at a time (Entry Interval apart), walk around freely (Stops Before
-// Leaving: objects to look at or free spots), then walk to the Exit Cell (R6C4) and leave there. A visitor who left
-// comes in again after Away Seconds with new colours and height, so about Count people are in the store. A cell with
-// an object on it: the nearest walkable point next to it is the door.
+// Visitors appear on the free floor just outside the Entrance Cell (R1C1: in the entrance aisle in front of it), one at
+// a time (Entry Interval apart), walk straight in onto the grid, walk around freely (Stops Before Leaving: objects to
+// look at or free spots), then walk to the Exit Cell (R6C4), step out onto the free floor beside it (the aisle right of
+// C4) and disappear there. A visitor who left comes in again after Away Seconds with new colours and height, so about
+// Count people are in the store. Outside the grid there is no NavMesh: the steps in and out are a straight walk
+// (Door Step long, limited by the floor there) with the agent off. The door is on the side of the cell with the most
+// free floor beyond the grid edge (from the room's size); with an object on the cell, the nearest free part of that
+// edge. A cell with no free floor beyond it: visitors appear and disappear on the cell itself.
 //   P: visitors on / off (not while typing a prompt). Off: everyone is gone at once. On: they come in one by one at
 //      the entrance again (also when Play starts), not all at the same moment.
 //
@@ -56,6 +60,8 @@ public class CrowdSimulation : MonoBehaviour
     public Vector2Int stopsBeforeLeaving = new Vector2Int(3, 6);
     [Tooltip("Seconds a visitor who left stays away before coming in again")]
     public Vector2 awaySeconds = new Vector2(3f, 10f);
+    [Tooltip("How far outside the grid edge visitors appear and disappear (m), at most; less where the aisle is narrow")]
+    public float doorStep = 0.8f;
 
     [Header("Visitors")]
     [Tooltip("Show the visitors when Play starts (P turns them on and off)")]
@@ -115,8 +121,12 @@ public class CrowdSimulation : MonoBehaviour
         public float wait, stuck, awayUntil;
         public bool walking, inside, leaving;
         public int stopsLeft, exitTries;
+        public int stage;            // Away, WalkIn, Roam, WalkOut
+        public Vector3 walkTo, outside;   // straight walk in / out (off the NavMesh); outside = where it leaves
+        public bool outsideExit;
     }
 
+    const int Away = 0, WalkIn = 1, Roam = 2, WalkOut = 3;
     readonly List<Visitor> visitors = new List<Visitor>();
     readonly Dictionary<Color, Material> materials = new Dictionary<Color, Material>();
     NavMeshDataInstance navInstance;
@@ -383,11 +393,17 @@ public class CrowdSimulation : MonoBehaviour
         if (on && !navInstance.valid) return;   // Start turns them on when the NavMesh is built
         if (crowdRoot == null) crowdRoot = new GameObject("Crowd").transform;
         if (on) SyncCount();
-        Vector3 inDoor, outDoor;
-        bool doors = DoorPoint(entranceCell, out inDoor) & DoorPoint(exitCell, out outDoor);
-        Debug.Log("[Crowd] visitors " + (on ? "on: " + visitors.Count + ", one by one at " + entranceCell + " " + Xz(inDoor) +
-                  ", leaving at " + exitCell + " " + Xz(outDoor) + (doors ? "" : " (a door cell is not on the board)") : "off") +
-                  "   (P)");
+        string doors = "";
+        if (on)
+        {
+            Vector3 a, b, c, d;
+            bool inWalk, outWalk;
+            DoorPoints(entranceCell, out a, out b, out inWalk);
+            DoorPoints(exitCell, out c, out d, out outWalk);
+            doors = ", coming in " + (inWalk ? "from " + Xz(b) + " outside " + entranceCell + " to " + Xz(a) : "on " + entranceCell + " " + Xz(a)) +
+                    ", leaving " + (outWalk ? "from " + Xz(c) + " to " + Xz(d) + " beside " + exitCell : "on " + exitCell + " " + Xz(c));
+        }
+        Debug.Log("[Crowd] visitors " + (on ? "on: " + visitors.Count + " one by one" + doors : "off") + "   (P)");
     }
 
     static string Xz(Vector3 p) { return "(" + p.x.ToString("0.0") + ", " + p.z.ToString("0.0") + ")"; }
@@ -423,6 +439,80 @@ public class CrowdSimulation : MonoBehaviour
         return true;
     }
 
+    // A door of a grid edge cell: inside = the walkable point just inside the grid edge, outside = the free floor beyond
+    // it (Door Step out). walk = false (outside == inside) when there is no free floor beyond the cell's edges.
+    // False when there is no door at all (the cell is not on the board and nothing walkable is near).
+    bool DoorPoints(string cell, out Vector3 inside, out Vector3 outside, out bool walk)
+    {
+        walk = false;
+        outside = Vector3.zero;
+        int row, col;
+        if (spawner == null || !BoardCoordinates.TryParseLabel(cell, out row, out col) || room == null)
+        {
+            bool ok = DoorPoint(cell, out inside);
+            outside = inside;
+            return ok;
+        }
+        Transform g = spawner.BoardSpace;
+        Vector3 sc = g.lossyScale;
+        float cx = spawner.cellSize * Mathf.Abs(sc.x), cz = spawner.cellSize * Mathf.Abs(sc.z);
+        float w = spawner.Cols * cx, d = spawner.Rows * cz;
+        // the grid edges of this cell (front, back, left, right) and the free floor beyond each, in the room's box
+        var edges = new List<KeyValuePair<Vector3, Vector3>>();   // edge middle (board space) -> outward direction
+        if (row == 0) edges.Add(new KeyValuePair<Vector3, Vector3>(new Vector3((col + 0.5f) * cx, 0f, 0f), new Vector3(0f, 0f, -1f)));
+        if (row == spawner.Rows - 1) edges.Add(new KeyValuePair<Vector3, Vector3>(new Vector3((col + 0.5f) * cx, 0f, d), new Vector3(0f, 0f, 1f)));
+        if (col == 0) edges.Add(new KeyValuePair<Vector3, Vector3>(new Vector3(0f, 0f, (row + 0.5f) * cz), new Vector3(-1f, 0f, 0f)));
+        if (col == spawner.Cols - 1) edges.Add(new KeyValuePair<Vector3, Vector3>(new Vector3(w, 0f, (row + 0.5f) * cz), new Vector3(1f, 0f, 0f)));
+        Bounds roomBox = room.RoomBoundsWorld();
+        float r = settings.agentRadius, best = 0f;
+        Vector3 edge = Vector3.zero, outDir = Vector3.zero;
+        foreach (var e in edges)
+        {
+            Vector3 m = g.position + g.rotation * e.Key, dir = g.rotation * e.Value;
+            float free = FreeBeyond(roomBox, m, dir);
+            if (free > best) { best = free; edge = m; outDir = dir; }
+        }
+        if (best < 2f * r + 0.1f)   // a wall right at the grid edge: the door is on the cell itself
+        {
+            bool ok = DoorPoint(cell, out inside);
+            outside = inside;
+            return ok;
+        }
+        // the walkable point just inside the edge, at the cell, else along the edge (an object on the cell)
+        // along the edge: the board's x axis for a front / back edge, its z axis for a left / right edge
+        Vector3 along = Mathf.Abs(Vector3.Dot(outDir, g.rotation * Vector3.forward)) > 0.5f ? g.rotation * new Vector3(1f, 0f, 0f)
+                                                                                         : g.rotation * new Vector3(0f, 0f, 1f);
+        float inset = r + 0.05f;
+        for (int k = 0; k <= 16; k++)
+        {
+            float off = ((k + 1) / 2) * 0.25f * (k % 2 == 1 ? 1f : -1f);   // 0, +0.25, -0.25, +0.5 ...
+            Vector3 p = edge - outDir * inset + along * off;
+            p.y = floorY;
+            NavMeshHit hit;
+            if (!NavMesh.SamplePosition(p, out hit, 0.2f, filter)) continue;
+            inside = hit.position;
+            float step = Mathf.Min(doorStep, best - r - 0.05f);
+            outside = inside + outDir * (Vector3.Dot(edge - inside, outDir) + step);   // straight out, across the edge
+            outside.y = floorY;
+            walk = true;
+            return true;
+        }
+        bool found = DoorPoint(cell, out inside);   // the whole edge is blocked: the door is on the cell
+        outside = inside;
+        return found;
+    }
+
+    // free floor from a grid edge point along dir until the room's inner box ends (m)
+    static float FreeBeyond(Bounds box, Vector3 from, Vector3 dir)
+    {
+        float t = float.MaxValue;
+        if (dir.x > 1e-4f) t = Mathf.Min(t, (box.max.x - from.x) / dir.x);
+        else if (dir.x < -1e-4f) t = Mathf.Min(t, (box.min.x - from.x) / dir.x);
+        if (dir.z > 1e-4f) t = Mathf.Min(t, (box.max.z - from.z) / dir.z);
+        else if (dir.z < -1e-4f) t = Mathf.Min(t, (box.min.z - from.z) / dir.z);
+        return t == float.MaxValue ? 0f : Mathf.Max(0f, t);
+    }
+
     // the next visitor comes in when the entrance is clear and Entry Interval has passed
     void EnterNext()
     {
@@ -431,50 +521,100 @@ public class CrowdSimulation : MonoBehaviour
         foreach (var v in visitors)
             if (!v.inside && Time.time >= v.awayUntil) { next = v; break; }
         if (next == null) return;
-        Vector3 door;
-        if (!DoorPoint(entranceCell, out door)) { nextEntry = Time.time + 1f; return; }
-        bool busy = player != null && Flat(player.transform.position - door) < 0.8f;
-        foreach (var v in visitors) busy |= v.inside && Flat(v.root.position - door) < 0.7f;
+        Vector3 inDoor, outDoor;
+        bool walkIn;
+        if (!DoorPoints(entranceCell, out inDoor, out outDoor, out walkIn)) { nextEntry = Time.time + 1f; return; }
+        bool busy = player != null && (Flat(player.transform.position - inDoor) < 0.8f || Flat(player.transform.position - outDoor) < 0.8f);
+        foreach (var v in visitors)
+            busy |= v.inside && (v.stage == WalkIn || Flat(v.root.position - inDoor) < 0.7f || Flat(v.root.position - outDoor) < 0.7f);
         if (busy) { nextEntry = Time.time + 0.5f; return; }   // the one before is still in the doorway
-        Enter(next, door);
+        Enter(next, inDoor, outDoor, walkIn);
         nextEntry = Time.time + Random.Range(entryInterval.x, entryInterval.y);
     }
 
-    void Enter(Visitor v, Vector3 door)
+    void Enter(Visitor v, Vector3 inDoor, Vector3 outDoor, bool walkIn)
     {
         Dress(v);   // new colours and height for each visit
-        Vector3 inward = builtBounds.center - door;
+        Vector3 start = walkIn ? outDoor : inDoor;
+        Vector3 inward = walkIn ? inDoor - outDoor : builtBounds.center - inDoor;
         inward.y = 0f;
-        v.root.SetPositionAndRotation(door, inward.sqrMagnitude > 1e-4f ? Quaternion.LookRotation(inward) : Quaternion.identity);
+        v.root.SetPositionAndRotation(start, inward.sqrMagnitude > 1e-4f ? Quaternion.LookRotation(inward) : Quaternion.identity);
+        v.agent.enabled = !walkIn;   // off the NavMesh until it steps onto the grid
         v.root.gameObject.SetActive(true);
-        v.agent.Warp(door);
         v.inside = true;
         v.leaving = false;
         v.look = null;
         v.phase = v.swing = 0f;
         v.exitTries = 0;
         v.stopsLeft = Random.Range(stopsBeforeLeaving.x, Mathf.Max(stopsBeforeLeaving.x, stopsBeforeLeaving.y) + 1);
+        if (walkIn)
+        {
+            v.stage = WalkIn;
+            v.walkTo = inDoor;
+            return;
+        }
+        v.stage = Roam;
+        v.agent.Warp(inDoor);
         NewTarget(v);
     }
 
-    // walks to the exit cell
+    // walks to the exit cell (then out, see StepOff)
     void HeadOut(Visitor v)
     {
-        Vector3 door;
-        if (!DoorPoint(exitCell, out door)) { Leave(v, true); return; }
+        Vector3 inDoor, outDoor;
+        if (!DoorPoints(exitCell, out inDoor, out outDoor, out v.outsideExit)) { Leave(v, true); return; }
+        v.outside = outDoor;
         v.leaving = true;
         v.look = null;
         v.agent.updateRotation = true;
-        v.target = door;
+        v.target = inDoor;
         v.stuck = 0f;
-        v.walking = v.agent.SetDestination(door);
+        v.walking = v.agent.SetDestination(inDoor);
         if (!v.walking) Leave(v, true);
+    }
+
+    // at the exit door: off the NavMesh, a straight walk out onto the free floor, then gone
+    void StepOff(Visitor v)
+    {
+        if (!v.outsideExit) { Leave(v, true); return; }
+        v.agent.enabled = false;
+        v.stage = WalkOut;
+        v.walkTo = v.outside;
+        v.walking = v.leaving = false;
+    }
+
+    // a straight walk in or out (no NavMesh outside the grid)
+    void WalkStraight(Visitor v, float dt)
+    {
+        Vector3 p = v.root.position, to = v.walkTo;
+        to.y = p.y;
+        Vector3 d = to - p;
+        float dist = Flat(d), step = v.agent.speed * dt;
+        if (dist <= step)
+        {
+            v.root.position = to;
+            Animate(v, dt, 0f);
+            if (v.stage == WalkIn)   // on the grid: the NavMesh takes over
+            {
+                v.agent.enabled = true;
+                v.agent.Warp(to);
+                v.stage = Roam;
+                NewTarget(v);
+            }
+            else Leave(v, true);
+            return;
+        }
+        d.y = 0f;
+        v.root.position = p + d / dist * step;
+        v.root.rotation = Quaternion.RotateTowards(v.root.rotation, Quaternion.LookRotation(d), 360f * dt);
+        Animate(v, dt, v.agent.speed);
     }
 
     // gone from the store; comes back after Away Seconds
     void Leave(Visitor v, bool comeBackLater)
     {
         v.inside = v.leaving = v.walking = false;
+        v.stage = Away;
         v.look = null;
         if (v.root != null) v.root.gameObject.SetActive(false);
         v.awayUntil = comeBackLater ? Time.time + Random.Range(awaySeconds.x, awaySeconds.y) : 0f;
@@ -511,6 +651,11 @@ public class CrowdSimulation : MonoBehaviour
 
     void Step(Visitor v, float dt)
     {
+        if (v.stage == WalkIn || v.stage == WalkOut)
+        {
+            WalkStraight(v, dt);
+            return;
+        }
         NavMeshAgent a = v.agent;
         if (a == null || !a.isActiveAndEnabled) return;
         if (!a.isOnNavMesh)
@@ -520,13 +665,14 @@ public class CrowdSimulation : MonoBehaviour
         }
         if (v.walking && v.leaving)
         {
-            if (!a.pathPending && a.remainingDistance <= a.stoppingDistance + 0.3f) { Leave(v, true); return; }
+            if (!a.pathPending && a.remainingDistance <= a.stoppingDistance + 0.3f) { StepOff(v); return; }
             if (a.velocity.sqrMagnitude < 0.01f && !a.pathPending) v.stuck += dt;
             else v.stuck = 0f;
             if (v.stuck > 3f)   // the way out is blocked (the player, an object that just arrived ...)
             {
                 v.stuck = 0f;
-                if (Flat(v.root.position - v.target) < 1.5f || ++v.exitTries >= 3) { Leave(v, true); return; }
+                if (Flat(v.root.position - v.target) < 1.5f) { StepOff(v); return; }
+                if (++v.exitTries >= 3) { Leave(v, true); return; }
                 HeadOut(v);
             }
         }
@@ -562,7 +708,7 @@ public class CrowdSimulation : MonoBehaviour
                 else NewTarget(v);
             }
         }
-        Animate(v, dt);
+        Animate(v, dt, a.velocity.magnitude);
     }
 
     void NewTarget(Visitor v)
@@ -672,7 +818,7 @@ public class CrowdSimulation : MonoBehaviour
 
     void KeepOnNavMesh(Visitor v)
     {
-        if (!v.inside || v.agent == null || !v.agent.isActiveAndEnabled || v.agent.isOnNavMesh) return;
+        if (v.stage != Roam || v.agent == null || !v.agent.isActiveAndEnabled || v.agent.isOnNavMesh) return;
         NavMeshHit hit;
         if (NavMesh.SamplePosition(v.root.position, out hit, 3f, filter)) v.agent.Warp(hit.position);
         else
@@ -685,9 +831,8 @@ public class CrowdSimulation : MonoBehaviour
     }
 
     // walk cycle: legs and arms swing with the distance walked, the body bobs a little
-    static void Animate(Visitor v, float dt)
+    static void Animate(Visitor v, float dt, float speed)
     {
-        float speed = v.agent.velocity.magnitude;
         v.phase += speed / Mathf.Max(0.2f, v.stride) * Mathf.PI * dt;
         float target = Mathf.Clamp01(speed / 1.2f) * 30f;
         v.swing = Mathf.MoveTowards(v.swing, target, 120f * dt);
