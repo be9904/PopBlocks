@@ -24,8 +24,19 @@ Settings: a flag, or else an environment variable (genserver passes its environm
                                       | 1 (TRELLIS.2's low-VRAM mode: each model is on the GPU only while it runs; costs
                                       a few seconds of copying). On a 32 GB RTX 5090, 1024_cascade with all models on the
                                       GPU ran out of memory after sampling (measured), hence auto. On "out of memory" a
-                                      job is retried by itself: in low-VRAM mode if it was off, else with the 512
-                                      pipeline (smaller mesh, less detail; "fallback_pipeline" in its JSON line).
+                                      job is retried by itself: in low-VRAM mode if it was off, else one resolution
+                                      step lower (cascade pipelines, see --max-tokens), else with the 512 pipeline
+                                      (smaller mesh, less detail; "fallback_pipeline" in its JSON line).
+  --max-tokens    TRELLIS2_MAX_TOKENS token limit of the high-resolution shape stage of the cascade pipelines (default
+                                      49152, TRELLIS.2's own max_num_tokens; 0 = no limit). An object with more tokens
+                                      is made at a lower resolution (1024 -> 896 -> 768 -> 640, the way TRELLIS.2 does
+                                      it for 1536_cascade). The token count is known before that stage starts, so the
+                                      object starts lighter instead of running out of memory part way. GPU memory and
+                                      time grow with the token count: a detailed object (clothes, plants, piles) can
+                                      have far more tokens than a simple one. When an object still runs out of memory,
+                                      90% of its token count becomes the limit on this GPU (not below 16384) for later
+                                      objects and later runs too; it is kept in trellis2_memory.json next to the
+                                      outputs (TRELLIS2_MEMORY_FILE to choose the file; delete it to forget).
   --model         TRELLIS2_MODEL      Hugging Face repo or local folder (default microsoft/TRELLIS.2-4B)
   TRELLIS2_REPO: the TRELLIS.2 checkout (default: TRELLIS.2 next to this file)
   --weights       TRELLIS2_WEIGHTS    a folder with the weights downloaded as plain folders (hf download ... --local-dir),
@@ -39,15 +50,18 @@ Settings: a flag, or else an environment variable (genserver passes its environm
 
 One JSON line per job is printed on stdout (everything else goes to stderr), with the fields of run_trellis.py:
   {"index", "mode", "input", "out", "seed", "ok", "load_s", "gen_s", "export_s", "peak_vram_gb",
-   "vertices", "faces", "textured"}  plus  "pipeline", "attn", "rembg", "low_vram" (and "fallback_pipeline",
-   "oom_peak_gb" after running out of GPU memory).
+   "vertices", "faces", "textured"}  plus  "pipeline", "attn", "rembg", "low_vram", "resolution" and "tokens" (of
+   the high-resolution shape stage; "full_tokens" and "token_limit" when the limit lowered the resolution), and
+   "oom_peak_gb", "oom_retry" (what the successful try changed) and "fallback_pipeline" after running out of memory.
 
-GPU memory: CuMesh (mesh simplification and remeshing in the export) allocates GPU memory with cudaMalloc itself,
-outside PyTorch's memory cache. PyTorch keeps the memory it used for sampling reserved, so before this script gave it
-back (torch.cuda.empty_cache) between sampling and export, a large object failed with "[CuMesh] CUDA error ... out of
-memory" although the GPU had room. That failed cudaMalloc also stayed behind as CUDA's last error, which PyTorch then
-reported at its first step of the NEXT object ("AcceleratorError: CUDA error: out of memory"), so one big object cost
-two. After a failure the script now clears that error (cuda_ok) before the next object.
+GPU memory: CuMesh (mesh hole filling, simplification and remeshing) allocates GPU memory with cudaMalloc itself,
+outside PyTorch's memory cache. PyTorch keeps the memory it used for sampling and decoding reserved, so a large object
+failed with "[CuMesh] CUDA error ... out of memory" although the GPU had room. TRELLIS.2 runs CuMesh inside
+pipeline.run too (Mesh.fill_holes right after decoding, while PyTorch still holds the decoders' memory), so every
+CuMesh step of TRELLIS.2's Mesh now gives PyTorch's cached memory back first (free_before_cumesh), as the export does.
+A failed cudaMalloc also stays behind as CUDA's last error, which PyTorch then reported at its first step of the NEXT
+object ("AcceleratorError: CUDA error: out of memory"), so one big object cost two. After a failure the script clears
+that error (cuda_ok) before the next object.
   gen_s    = background removal + conditioning + sampling + decoding (pipeline.run)
   export_s = mesh simplification, remeshing, UV unwrapping, texture baking and the GLB write
 """
@@ -87,6 +101,8 @@ def parse_args():
     p.add_argument("--attn", default=env("TRELLIS2_ATTN", "auto"))
     p.add_argument("--rembg", default=env("TRELLIS2_REMBG", "auto"))
     p.add_argument("--low-vram", choices=("auto", "0", "1"), default=env("TRELLIS2_LOW_VRAM", "auto"))
+    p.add_argument("--max-tokens", type=int, default=int(env("TRELLIS2_MAX_TOKENS", "49152")),
+                   help="token limit of the high-resolution shape stage (0 = none)")
     p.add_argument("--model", default=env("TRELLIS2_MODEL", "microsoft/TRELLIS.2-4B"))
     p.add_argument("--weights", default=env("TRELLIS2_WEIGHTS", ""),
                    help="folder with the weights as plain folders (see the top of this file)")
@@ -334,6 +350,168 @@ def choose_rembg(choice, used, root=None):
     rembg_mod.BiRefNet = make
 
 
+# ------------------------------------------------------------------------------------------ GPU memory
+
+CASCADES = ("1024_cascade", "1536_cascade")
+LOWEST_RESOLUTION = 640   # the token limit lowers the resolution in steps of 128 down to this (512 + 128)
+NO_LIMIT = 2 ** 31 - 1
+MIN_LEARNED_TOKENS = 16384   # the learned limit never goes lower than this
+CASCADE_PARAMS = ["self", "lr_cond", "cond", "flow_model_lr", "flow_model", "lr_resolution", "resolution", "coords",
+                  "sampler_params", "max_num_tokens"]
+
+
+def limit_tokens(info):
+    """TRELLIS.2's token limit (max_num_tokens) for the 1024 stage of 1024_cascade too.
+
+    sample_shape_slat_cascade lowers the resolution in steps of 128 until the shape has fewer tokens than
+    max_num_tokens, but stops at 1024 ("or hr_resolution == 1024"), so 1024_cascade had no limit at all. A detailed
+    object (a rack of clothes: 26 s per sampling step on an RTX 5090) then also needs far more memory for decoding and
+    for CuMesh. This is TRELLIS.2's own method (commit 75fbf01, pinned in setup_trellis2.sh) with that one condition
+    changed: the resolution may go down to LOWEST_RESOLUTION. It writes the resolution and token counts into info.
+    Returns False (and changes nothing) when TRELLIS.2's method is not the one this was written for.
+    """
+    import inspect
+    import torch
+    mod = importlib.import_module("trellis2.pipelines.trellis2_image_to_3d")
+    cls = mod.Trellis2ImageTo3DPipeline
+    if list(inspect.signature(cls.sample_shape_slat_cascade).parameters) != CASCADE_PARAMS:
+        print("token limit: TRELLIS.2's sample_shape_slat_cascade is not the one this script knows (setup_trellis2.sh "
+              "pins the version); 1024_cascade runs without a token limit", file=sys.stderr)
+        return False
+    SparseTensor = mod.SparseTensor
+
+    def sample_shape_slat_cascade(self, lr_cond, cond, flow_model_lr, flow_model, lr_resolution, resolution, coords,
+                                  sampler_params={}, max_num_tokens=49152):
+        # LR
+        noise = SparseTensor(
+            feats=torch.randn(coords.shape[0], flow_model_lr.in_channels).to(self.device),
+            coords=coords,
+        )
+        sampler_params = {**self.shape_slat_sampler_params, **sampler_params}
+        if self.low_vram:
+            flow_model_lr.to(self.device)
+        slat = self.shape_slat_sampler.sample(
+            flow_model_lr, noise, **lr_cond, **sampler_params, verbose=True, tqdm_desc="Sampling shape SLat",
+        ).samples
+        if self.low_vram:
+            flow_model_lr.cpu()
+        std = torch.tensor(self.shape_slat_normalization['std'])[None].to(slat.device)
+        mean = torch.tensor(self.shape_slat_normalization['mean'])[None].to(slat.device)
+        slat = slat * std + mean
+
+        # Upsample
+        if self.low_vram:
+            self.models['shape_slat_decoder'].to(self.device)
+            self.models['shape_slat_decoder'].low_vram = True
+        hr_coords = self.models['shape_slat_decoder'].upsample(slat, upsample_times=4)
+        if self.low_vram:
+            self.models['shape_slat_decoder'].cpu()
+            self.models['shape_slat_decoder'].low_vram = False
+        hr_resolution = resolution
+        full_tokens = None
+        while True:
+            quant_coords = torch.cat([
+                hr_coords[:, :1],
+                ((hr_coords[:, 1:] + 0.5) / lr_resolution * (hr_resolution // 16)).int(),
+            ], dim=1)
+            coords = quant_coords.unique(dim=0)
+            num_tokens = coords.shape[0]
+            if full_tokens is None:
+                full_tokens = num_tokens
+            # the one change: TRELLIS.2 has "or hr_resolution == 1024" here
+            if num_tokens < max_num_tokens or hr_resolution - 128 < LOWEST_RESOLUTION:
+                if hr_resolution != resolution:
+                    print(f"Due to the limited number of tokens, the resolution is reduced to {hr_resolution}.")
+                break
+            hr_resolution -= 128
+        info.update(resolution=hr_resolution, tokens=num_tokens, full_tokens=full_tokens)
+        limit = "none" if max_num_tokens >= NO_LIMIT else max_num_tokens
+        print(f"shape: {num_tokens} tokens at resolution {hr_resolution}" +
+              (f" ({full_tokens} at {resolution})" if hr_resolution != resolution else "") + f", limit {limit}",
+              file=sys.stderr)
+
+        # Sample structured latent
+        noise = SparseTensor(
+            feats=torch.randn(coords.shape[0], flow_model.in_channels).to(self.device),
+            coords=coords,
+        )
+        sampler_params = {**self.shape_slat_sampler_params, **sampler_params}
+        if self.low_vram:
+            flow_model.to(self.device)
+        slat = self.shape_slat_sampler.sample(
+            flow_model, noise, **cond, **sampler_params, verbose=True, tqdm_desc="Sampling shape SLat",
+        ).samples
+        if self.low_vram:
+            flow_model.cpu()
+
+        std = torch.tensor(self.shape_slat_normalization['std'])[None].to(slat.device)
+        mean = torch.tensor(self.shape_slat_normalization['mean'])[None].to(slat.device)
+        slat = slat * std + mean
+
+        return slat, hr_resolution
+
+    cls.sample_shape_slat_cascade = sample_shape_slat_cascade
+    return True
+
+
+def free_before_cumesh(free):
+    """Every CuMesh step of TRELLIS.2's Mesh (fill_holes, simplify, remove_faces) calls free() first, so CuMesh's own
+    cudaMalloc gets the memory PyTorch keeps cached (see the top of this file). TRELLIS.2's decode_latent runs
+    Mesh.fill_holes right after the two decoders, the largest PyTorch allocations of a run."""
+    try:
+        base = importlib.import_module("trellis2.representations.mesh.base")
+    except Exception as e:
+        print(f"free_before_cumesh: {type(e).__name__}: {e}", file=sys.stderr)
+        return
+
+    def wrap(method):
+        def run(self, *a, **kw):
+            free()
+            return method(self, *a, **kw)
+        run.frees_gpu = True
+        run.__name__, run.__doc__ = method.__name__, method.__doc__
+        return run
+
+    for name in ("fill_holes", "simplify", "remove_faces"):
+        method = base.Mesh.__dict__.get(name)
+        if method is not None and not getattr(method, "frees_gpu", False):
+            setattr(base.Mesh, name, wrap(method))
+
+
+class LearnedLimit:
+    """A token limit learned from out-of-memory errors on this GPU. It is kept in a small JSON file next to the
+    outputs (genserver's cache folder), so later objects and later runs start below the token count that ran out of
+    memory instead of failing first and starting again. Delete the file to forget it."""
+
+    def __init__(self, path=None, gpu=None):
+        self.path, self.gpu, self.value, self.info = path, gpu, None, {}
+        if not path:
+            return
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            if d.get("gpu") == gpu and int(d.get("max_tokens", 0)) > 0:
+                self.value, self.info = int(d["max_tokens"]), d
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+    def learn(self, tokens):
+        """Ran out of memory at this many tokens: the limit becomes 90% of it. True when the limit went down.
+        Not below MIN_LEARNED_TOKENS: running out of memory with fewer tokens is not a matter of this object's size."""
+        new = int(tokens * 0.9)
+        if not self.path or new < MIN_LEARNED_TOKENS or (self.value is not None and new >= self.value):
+            return False
+        self.value = new
+        self.info = {"gpu": self.gpu, "max_tokens": new, "out_of_memory_at": int(tokens),
+                     "when": time.strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            with open(self.path, "w") as f:
+                json.dump(self.info, f, indent=1)
+        except OSError as e:
+            print(f"token limit: could not save {self.path} ({e}); it holds for this run only", file=sys.stderr)
+        return True
+
+
 # ------------------------------------------------------------------------------------------ main
 
 def hint(err):
@@ -380,10 +558,22 @@ def main():
     import torch
     OOM = getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError)
 
+    def free_gpu():
+        """PyTorch's cached GPU memory back to the driver, for CuMesh's own cudaMalloc (see the top of this file)."""
+        gc.collect()
+        torch.cuda.empty_cache()
+
     attn = choose_attention(args.attn)
     used = {"rembg": args.rembg}
     sys.path.insert(0, REPO)
     pipe, load_s, load_err = None, 0.0, None
+    shape_info = {}     # resolution and token counts of the current run (limit_tokens)
+    limited = False
+    learned = LearnedLimit()
+
+    def token_limit():
+        """The configured limit (--max-tokens), or the learned one when that is lower."""
+        return min(args.max_tokens if args.max_tokens > 0 else NO_LIMIT, learned.value or NO_LIMIT)
     torch.cuda.reset_peak_memory_stats()
     try:
         import trimesh
@@ -400,11 +590,23 @@ def main():
                 use_local_weights(root)
         fix_dinov3(root)
         choose_rembg(args.rembg, used, root)
+        limited = limit_tokens(shape_info)
+        free_before_cumesh(free_gpu)
         gpu_gb = torch.cuda.get_device_properties(0).total_memory / 2 ** 30
         low_vram = args.low_vram == "1" or (args.low_vram == "auto" and gpu_gb < 40)
+        if limited:
+            learned = LearnedLimit(os.environ.get("TRELLIS2_MEMORY_FILE") or os.path.join(
+                os.path.dirname(os.path.abspath(todo[0][1]["out"])), "trellis2_memory.json"),
+                f"{torch.cuda.get_device_name(0)} {gpu_gb:.1f} GB")
+        limit = token_limit()
         print(f"TRELLIS.2: {args.model}, pipeline {args.pipeline}, attention {attn}, "
               f"low_vram {int(low_vram)} ({args.low_vram}, GPU {gpu_gb:.1f} GB), "
+              f"token limit {limit if limit < NO_LIMIT else 'none'}{'' if limited else ' (not applied)'}, "
               f"decimate {args.decimate}, texture {args.texture_size}", file=sys.stderr)
+        if learned.value:
+            print(f"token limit {learned.value}: learned from running out of memory at "
+                  f"{learned.info.get('out_of_memory_at')} tokens ({learned.info.get('when')}); "
+                  f"delete {learned.path} to forget it", file=sys.stderr)
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         pipe = Trellis2ImageTo3DPipeline.from_pretrained(args.model)
@@ -427,11 +629,6 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
 
-    def free_gpu():
-        """PyTorch's cached GPU memory back to the driver, for CuMesh's own cudaMalloc (see the top of this file)."""
-        gc.collect()
-        torch.cuda.empty_cache()
-
     def cuda_ok():
         """Clears the CUDA error a failed object left behind and checks the GPU works. PyTorch raises a pending error
         at its next kernel launch and clears it by reading it; False when the GPU keeps failing (the CUDA context is
@@ -450,12 +647,13 @@ def main():
         # AcceleratorError "CUDA error: out of memory"
         return isinstance(e, OOM) or "out of memory" in str(e).lower()
 
-    def run_job(job, seed, pipeline):
+    def run_job(job, seed, pipeline, max_tokens):
         image = Image.open(job["image"])
         image.load()
+        shape_info.clear()
         t0 = time.perf_counter()
         with flash_attn_from_sdpa(attn == "sdpa"):
-            mesh = pipe.run(image, seed=seed, pipeline_type=pipeline)[0]
+            mesh = pipe.run(image, seed=seed, pipeline_type=pipeline, max_num_tokens=max_tokens)[0]
         torch.cuda.synchronize()
         t1 = time.perf_counter()
         free_gpu()   # before CuMesh: the memory PyTorch reserved while sampling, for CuMesh's own allocations
@@ -494,10 +692,11 @@ def main():
             rec["error"] = "not run: CUDA error on an earlier object (" + broken + ")"
         else:
             pipeline = args.pipeline
+            max_tokens = token_limit()
             while True:
                 oom, msg = False, None
                 try:
-                    rec.update(run_job(job, seed, pipeline))
+                    rec.update(run_job(job, seed, pipeline, max_tokens))
                     rec["ok"] = True
                 except Exception as e:   # only text is kept, so the failed attempt's tensors can be freed
                     traceback.print_exc(file=sys.stderr)
@@ -514,19 +713,42 @@ def main():
                     rec["error"] = msg
                     break
                 rec.setdefault("oom_peak_gb", round(torch.cuda.max_memory_allocated() / 2 ** 30, 3))
+                res, tokens = shape_info.get("resolution"), shape_info.get("tokens")
+                lower = limited and pipeline in CASCADES and res and tokens
+                if lower and pipe.low_vram and learned.learn(tokens):
+                    print(f"token limit is now {learned.value} on this GPU (out of memory at {tokens} tokens), also "
+                          f"for the next objects and runs: they start one step lighter instead of failing first; "
+                          f"saved in {learned.path} (delete it to forget)", file=sys.stderr)
                 if not pipe.low_vram:
                     print(f"out of GPU memory (peak {rec['oom_peak_gb']} GB allocated): switching to TRELLIS.2's "
                           f"low-VRAM mode and trying again", file=sys.stderr)
                     to_low_vram()
+                    rec["oom_retry"] = "low-VRAM mode"
+                elif lower and res - 128 >= LOWEST_RESOLUTION:
+                    # 90% of the tokens: one step of 128 lower (a step has 70-80% of the tokens of the one above)
+                    max_tokens = min(token_limit(), max(1, int(tokens * 0.9)))
+                    print(f"out of GPU memory at resolution {res} ({tokens} tokens): trying again one step lighter, "
+                          f"with at most {max_tokens} tokens (a lower resolution, less detail)", file=sys.stderr)
+                    rec["oom_retry"] = "a lower resolution"
                 elif pipeline != "512":
                     print(f"out of GPU memory with the {pipeline} pipeline in low-VRAM mode: trying again with the 512 "
                           f"pipeline (smaller mesh, less detail)", file=sys.stderr)
                     pipeline = rec["fallback_pipeline"] = "512"
+                    rec["oom_retry"] = "the 512 pipeline"
                 else:
                     rec["error"] = "out of GPU memory, also in low-VRAM mode with the 512 pipeline: " + msg
                     break
                 torch.cuda.reset_peak_memory_stats()   # peak_vram_gb is then the retry's own
             rec["pipeline"] = pipeline
+            if rec["ok"]:
+                res = shape_info.get("resolution") or {"512": 512, "1024": 1024}.get(pipeline)
+                rec["resolution"] = res
+                if shape_info.get("tokens"):
+                    rec["tokens"] = shape_info["tokens"]
+                if shape_info.get("full_tokens", 0) > shape_info.get("tokens", 0):
+                    rec["full_tokens"], rec["token_limit"] = shape_info["full_tokens"], max_tokens
+                if rec.get("oom_retry") == "a lower resolution":
+                    rec["oom_retry"] = f"resolution {res}"
         rec["rembg"] = used["rembg"]
         rec["low_vram"] = bool(pipe.low_vram) if pipe is not None else args.low_vram == "1"
         if not broken:

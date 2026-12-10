@@ -1138,6 +1138,12 @@ def trellis_pass(ctx, job, plan, drawn, prompts, env, seed, log_path, suffix):
         if rec.get("fallback_pipeline"):
             job.note(f"{t['id']}: out of GPU memory (peak {rec.get('oom_peak_gb')} GB); made with the "
                      f"{rec['fallback_pipeline']} pipeline instead (less detail)")
+        elif rec.get("ok") and rec.get("oom_retry"):
+            job.note(f"{t['id']}: out of GPU memory (peak {rec.get('oom_peak_gb')} GB); made again with "
+                     f"{rec['oom_retry']}")
+        elif rec.get("ok") and rec.get("full_tokens"):
+            job.note(f"{t['id']}: detailed shape ({rec['full_tokens']} tokens, limit {rec.get('token_limit')}); "
+                     f"made at resolution {rec.get('resolution')} to fit in GPU memory")
         if rec.get("ok"):
             job.note(f"timing: TRELLIS {t['id']}: {rec.get('gen_s')} s 3D + {rec.get('export_s')} s texture bake / export")
             item = plan["objects"][t["id"]]
