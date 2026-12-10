@@ -13,7 +13,9 @@
 //   Input: <prompt>   /   Generating 2 / 8 ready   /   Enter or click to type a prompt
 // Debug mode (L) shows the details instead (mode, message id, the object being made, the server's last message).
 // Prompts queue up: a new prompt waits until the one before it is done (PromptQueuePanel at the bottom right shows
-// the queue and the saved scenes; PromptBar adds it, see autoAddQueuePanel).
+// the queue and the saved scenes; PromptBar adds it, see autoAddQueuePanel). With 3 prompts waiting or generating
+// (GenerationClient > Max Queue) the queue is full: the bar says so and Enter does not send (the text stays in the
+// field) until a prompt ends or is cancelled.
 //
 // If the scene has no GenerationClient, one is added with the pop-up roles of the final 8 blocks,
 // layout mode (FLUX photo of the space from the board layout + TRELLIS on the GPU server) and a 2.8 m height limit.
@@ -72,6 +74,7 @@ public class PromptBar : MonoBehaviour
     readonly List<string> history = new List<string>();
     readonly StringBuilder sb = new StringBuilder();
     GUIStyle field, label, small, panel, hint, smallField;
+    float refusedAt = -10f;   // Enter pressed while the queue was full
     Texture2D panelBg;
     Font font;
 
@@ -188,6 +191,14 @@ public class PromptBar : MonoBehaviour
     {
         if (!open) return;
         if (client != null) client.serverUrl = GenerationClient.NormalizeUrl(client.serverUrl);
+        if (submit && QueueFull() && (prompt ?? "").Trim().Length > 0)
+        {
+            Debug.LogWarning("[Prompt] not sent, the queue is full (" + client.ActiveCount + " / " + client.maxQueue +
+                             "): " + prompt.Trim());
+            refusedAt = Time.unscaledTime;
+            focusPending = true;
+            return;   // stays open with the text, to send when a place is free
+        }
         if (submit) Submit(prompt);
         open = false;
         IsTyping = false;
@@ -199,11 +210,18 @@ public class PromptBar : MonoBehaviour
         }
     }
 
-    /// <summary>Sends a prompt as if it was typed in the bar.</summary>
+    bool QueueFull() { return client != null && client.QueueFull; }
+
+    /// <summary>Sends a prompt as if it was typed in the bar (not when the queue is full).</summary>
     public void Submit(string text)
     {
         text = (text ?? "").Trim();
         if (text.Length == 0) return;
+        if (QueueFull())
+        {
+            Debug.LogWarning("[Prompt] not sent, the queue is full: " + text);
+            return;
+        }
         history.Add(text);
         if (history.Count > 5) history.RemoveAt(0);
         Debug.Log("[Prompt] " + text);
@@ -236,10 +254,10 @@ public class PromptBar : MonoBehaviour
             if (DebugMode.On)
             {
                 string closedStatus = StatusLine();
-                text = (closedStatus.Length > 0 ? closedStatus + "\n" : "") +
+                text = (closedStatus.Length > 0 ? closedStatus + "\n" : "") + (QueueFull() ? FullLine() + "\n" : "") +
                        "<b>Enter</b> or <b>click here</b>: type a prompt   (Esc frees the mouse)";
             }
-            else text = SimpleStatus() + "<b>Enter</b> or <b>click</b> to type a prompt";
+            else text = SimpleStatus() + (QueueFull() ? FullLine() : "<b>Enter</b> or <b>click</b> to type a prompt");
             var content = new GUIContent(text);
             float h = hint.CalcHeight(content, w);
             Rect hintRect = new Rect(x, Screen.height - h - 16f, w, h);
@@ -282,6 +300,8 @@ public class PromptBar : MonoBehaviour
 
         GUILayout.Label("<b>Prompt</b>   describe the pop-up space, e.g. \"cozy book cafe with warm wood and plants\"" +
                         "      Enter: generate   Esc: cancel", small);
+        if (QueueFull())
+            GUILayout.Label(FullLine() + (Time.unscaledTime - refusedAt < 3f ? "   <b>Not sent.</b>" : ""), label);
         GUILayout.BeginHorizontal();
         GUI.SetNextControlName(FieldName);
         prompt = GUILayout.TextField(prompt ?? "", 300, field, GUILayout.Height(36f));
@@ -342,16 +362,28 @@ public class PromptBar : MonoBehaviour
     string SimpleStatus()
     {
         if (client == null || string.IsNullOrEmpty(client.CurrentPrompt)) return "";
-        int total = client.Objects.Count, ready = 0;
-        foreach (var o in client.Objects) if (o.status == "loaded") ready++;
+        int total = client.Objects.Count, ready = 0, failed = 0;
+        foreach (var o in client.Objects)
+        {
+            if (o.status == "loaded") ready++;
+            else if (o.status == "failed") failed++;
+        }
         var q = client.ShownEntry;
         string state = q != null ? q.state : client.IsBusy ? "Generating" : "Done";
         if (state == "Generating" && q != null && q.scene != null) state = "Loading";
         sb.Length = 0;
         sb.Append("Input: ").Append(Shorten(client.CurrentPrompt, 90)).Append("\n");
         sb.Append("<color=").Append(PromptQueuePanel.StateColor(state)).Append(">").Append(state).Append("</color> ");
-        sb.Append(ready).Append(" / ").Append(total).Append(" ready\n");
+        sb.Append(ready).Append(" / ").Append(total).Append(" ready");
+        if (failed > 0) sb.Append("   <color=#FF7A7A>").Append(failed).Append(" failed (retry in the queue)</color>");
+        sb.Append("\n");
         return sb.ToString();
+    }
+
+    string FullLine()
+    {
+        return "<color=#FF7A7A>Queue full (" + client.ActiveCount + " / " + Mathf.Max(1, client.maxQueue) + "): new prompts " +
+               "are not sent.</color> Wait for one to finish or cancel one (x in the queue)";
     }
 
     static string Shorten(string text, int max)

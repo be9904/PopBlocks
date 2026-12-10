@@ -24,6 +24,11 @@
 // them by prompt text and LoadSavedScene shows one again (PromptQueuePanel > Saved scenes).
 // Prompts queue up: Generate / Enqueue add them to Queue and they run one after the other, each with the server
 // address and mode that were set when it was queued (so two servers, e.g. TRELLIS and TRELLIS.2, can take turns).
+// The queue starts empty in every Play session and holds at most Max Queue prompts waiting or generating; more are
+// refused and not sent. Cancel stops a waiting prompt (it is never sent) or the generating one (its server job too,
+// POST /cancel). Showing a saved scene is not a queue entry; it works when nothing is generating.
+// A new scene (prompt or saved scene) starts empty: the previous scene's objects go, and block types without an object
+// in the new scene show a plain white cube (BlockBoardSpawner.SetScenePlaceholders).
 // Only one job runs at a time; a new prompt replaces the old one.
 
 using System;
@@ -43,6 +48,10 @@ public class GenerationClient : MonoBehaviour
 {
     // New modes go at the end: scenes store the number, so the order of the existing ones must not change.
     public enum Mode { photoreal, claude, mock, mock_glb, layout }
+
+    [Tooltip("Most prompts waiting or generating at once. More are refused (not sent to the server) until one ends " +
+             "or is cancelled.")]
+    [Min(1)] public int maxQueue = 3;
 
     [Serializable]
     public class BlockRole
@@ -190,6 +199,20 @@ public class GenerationClient : MonoBehaviour
     public List<QueuedPrompt> Queue { get { return queue; } }
     /// <summary>The prompt being generated or shown now, or null.</summary>
     public QueuedPrompt CurrentEntry { get { return current; } }
+    /// <summary>Prompts waiting or generating (at most maxQueue).</summary>
+    public int ActiveCount
+    {
+        get
+        {
+            int n = 0;
+            foreach (var q in queue) if (q.state == "Waiting" || q.state == "Generating") n++;
+            return n;
+        }
+    }
+    /// <summary>True when no more prompts are taken (ActiveCount reached maxQueue).</summary>
+    public bool QueueFull { get { return ActiveCount >= Mathf.Max(1, maxQueue); } }
+    /// <summary>Why the last Enqueue / Retry / LoadSavedScene was refused (queue full, busy).</summary>
+    public string LastRefusal { get; private set; }
 
     /// <summary>The prompt whose objects are shown (running, or the last one that ended), or null.</summary>
     public QueuedPrompt ShownEntry { get { return current ?? (string.IsNullOrEmpty(CurrentPrompt) ? null : lastEnded); } }
@@ -354,12 +377,87 @@ public class GenerationClient : MonoBehaviour
         return AddToQueue(q);
     }
 
-    /// <summary>Queues showing a saved scene again (from SavedScenes).</summary>
+    /// <summary>Shows a saved scene (from SavedScenes, or a Done prompt) again, at once. Not a queue entry, so it
+    /// takes no queue place; refused (null, LastRefusal) while a prompt is generating.</summary>
     public QueuedPrompt LoadSavedScene(SavedScene scene)
     {
         if (scene == null || string.IsNullOrEmpty(scene.folder)) return null;
+        if (current != null || running != null)
+        {
+            LastRefusal = "a prompt is generating: wait, or cancel it, to show a saved scene";
+            Debug.LogWarning("[Generation] saved scene \"" + scene.prompt + "\" not shown: " + LastRefusal);
+            return null;
+        }
         var q = new QueuedPrompt { prompt = scene.prompt, serverUrl = serverUrl, mode = Mode.mock, engine = scene.engine ?? "", scene = scene };
-        return AddToQueue(q);
+        StartPrompt(q);
+        return q;
+    }
+
+    /// <summary>Cancels a prompt. Waiting: it leaves the queue (it was never sent). Generating: it stops now, the server
+    /// is told to stop its job (POST /cancel), objects already shown stay, and the next prompt starts.</summary>
+    public void Cancel(QueuedPrompt q)
+    {
+        if (q == null) return;
+        if (q.state == "Waiting")
+        {
+            queue.Remove(q);
+            if (logServerMessages) Debug.Log("[Generation] removed from the queue (not sent): \"" + q.prompt + "\"");
+            return;
+        }
+        if (q != current) return;
+        StopCurrent("Cancelled", "cancelled");
+        Status = "cancelled: " + q.prompt;
+        if (logServerMessages) Debug.Log("[Generation] cancelled \"" + q.prompt + "\" (message " + q.messageId + ")");
+    }
+
+    // the running prompt stops: its coroutine, its server job, its objects that were not made
+    void StopCurrent(string state, string why)
+    {
+        var q = current;
+        bool server = q != null && q.scene == null && running != null &&
+                      !(q.mode == Mode.mock && !string.IsNullOrEmpty(mockRunFolder));
+        string baseUrl = JobBaseUrl, rid = q != null ? q.messageId : null;
+        CancelRunning();
+        waitingTypes.Clear();
+        foreach (var o in objects)
+            if (o.status == "pending" || o.status == "running") { o.status = "cancelled"; o.error = why; }
+        EndEntry(state, why);
+        if (server && !string.IsNullOrEmpty(rid) && Application.isPlaying) StartCoroutine(SendCancel(baseUrl, rid));
+    }
+
+    // POST /cancel {"request_id"}: genserver stops the job of this message (and its follow-ups)
+    IEnumerator SendCancel(string baseUrl, string messageId)
+    {
+        using (var req = new UnityWebRequest(baseUrl + "/cancel", "POST"))
+        {
+            req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(
+                PopJson.Serialize(new Dictionary<string, object> { { "request_id", messageId } })));
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            req.timeout = 10;
+            string sendError;
+            var op = Send(req, out sendError);
+            if (op == null) { Debug.LogWarning("[Generation] cancel not sent: " + sendError); yield break; }
+            yield return op;
+            if (req.result == UnityWebRequest.Result.Success)
+            {
+                if (logServerMessages) Debug.Log("[Generation] server cancelled message " + messageId + ": " + req.downloadHandler.text);
+            }
+            else if (req.responseCode == 404)
+                Debug.LogWarning("[Generation] the server at " + baseUrl + " has no /cancel (older genserver: pull and restart " +
+                                 "it). Its job for " + messageId + " runs on until it ends, and the next prompt waits behind it.");
+            else
+                Debug.LogWarning("[Generation] cancel of " + messageId + " failed: " + req.error);
+        }
+    }
+
+    /// <summary>Sends a finished prompt again (same text, server and mode), for objects that failed. Leave the board as
+    /// it was: the server then takes the objects it already made from its cache and makes only the missing ones (from
+    /// the object pictures it already cut out, so TRELLIS only).</summary>
+    public QueuedPrompt Retry(QueuedPrompt q)
+    {
+        if (q == null || q.scene != null || string.IsNullOrEmpty(q.prompt)) return null;
+        return AddToQueue(new QueuedPrompt { prompt = q.prompt, serverUrl = q.serverUrl, mode = q.mode });
     }
 
     /// <summary>Takes a prompt that has not started out of the queue.</summary>
@@ -406,6 +504,14 @@ public class GenerationClient : MonoBehaviour
 
     QueuedPrompt AddToQueue(QueuedPrompt q)
     {
+        if (QueueFull)
+        {
+            LastRefusal = "the queue is full (" + ActiveCount + " / " + Mathf.Max(1, maxQueue) +
+                          "): wait for a prompt to finish or cancel one";
+            Debug.LogWarning("[Generation] not sent: \"" + q.prompt + "\" (" + LastRefusal + ")");
+            return null;
+        }
+        LastRefusal = null;
         queue.Add(q);
         if (q.scene == null && (q.mode == Mode.layout || q.mode == Mode.photoreal))
         {
@@ -457,7 +563,12 @@ public class GenerationClient : MonoBehaviour
         followUps = 0;
         styleJobId = null;
         waitingTypes.Clear();
-        if (spawner != null) spawner.RegisterBoard();   // the blocks on the board now are this scene's blocks
+        ClearTemplates();   // nothing of the previous scene stays; blocks without an object in this one are white
+        if (spawner != null)
+        {
+            spawner.SetScenePlaceholders(true);
+            spawner.RegisterBoard();   // the blocks on the board now are this scene's blocks
+        }
         if (q.scene != null)
         {
             StartSavedRun(q.scene.folder, null, q.scene);   // a saved scene again, no server
@@ -493,6 +604,11 @@ public class GenerationClient : MonoBehaviour
         if (q.scene != null) q.saved = q.scene;
         if (state == "Done" && q.scene == null) WriteSceneRecord(q);
         if (q.saved != null && string.IsNullOrEmpty(q.saved.engine)) q.saved.engine = q.engine;
+        for (int i = 0; queue.Count > 30 && i < queue.Count; )   // keep the history short (active ones stay)
+        {
+            if (queue[i].state != "Waiting" && queue[i].state != "Generating") queue.RemoveAt(i);
+            else i++;
+        }
         savedScenesDirty = true;
     }
 
@@ -888,17 +1004,15 @@ public class GenerationClient : MonoBehaviour
     /// <summary>Remove all generated objects; the spawner goes back to its prefabs / cubes.</summary>
     public void ClearGenerated()
     {
+        if (current != null) StopCurrent("Stopped", "cleared");   // its server job is cancelled too
         CancelRunning();
-        EndEntry("Stopped", "cleared");
-        foreach (var q in queue) if (q.state == "Waiting") q.state = "Stopped";
+        queue.RemoveAll(q => q.state == "Waiting");   // not sent yet
+        ClearTemplates();
         if (spawner != null)
         {
-            spawner.ClearGeneratedPrefabs();
+            spawner.SetScenePlaceholders(false);
             spawner.ClearRegistration();
         }
-        foreach (var g in templates.Values) DestroyTemplate(g);
-        templates.Clear();
-        templatePrompt.Clear();
         objects.Clear();
         waitingTypes.Clear();
         CurrentPrompt = null;
@@ -910,6 +1024,15 @@ public class GenerationClient : MonoBehaviour
             WallColor = null;
             if (SceneColorsChanged != null) SceneColorsChanged(null, null);
         }
+    }
+
+    // the generated objects of the shown scene go (the blocks show placeholders again)
+    void ClearTemplates()
+    {
+        if (spawner != null) spawner.ClearGeneratedPrefabs();
+        foreach (var g in templates.Values) DestroyTemplate(g);
+        templates.Clear();
+        templatePrompt.Clear();
     }
 
     // ------------------------------------------------------------ jobs

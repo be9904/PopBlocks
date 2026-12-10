@@ -1,16 +1,23 @@
 // PromptQueuePanel.cs
 // Bottom right of the Game view, next to the prompt bar: the prompt queue and the saved scenes.
-//  - Queue: the prompts of this Play session, oldest at the top. They run one after the other (GenerationClient).
-//      Waiting     gray; the x button takes it out of the queue
-//      Generating  yellow, with ready / total objects
-//      Done        green; click it to show that scene again
+//  - Queue: only prompts sent in this Play session (empty when the game starts), at most 3 rows, oldest at the top.
+//    They run one after the other (GenerationClient). At most Max Queue (3) wait or generate at once: the header then
+//    says full and new prompts are refused (not sent) until one ends or is cancelled. Rows: the waiting and
+//    generating prompts, then the latest finished ones in the rows left.
+//      Waiting     gray; x cancels it (it was never sent)
+//      Generating  yellow, with ready / total objects; x cancels it (the server stops its job too)
+//      Done        green; click it to show that scene again (when nothing is generating)
 //      Failed      red (point at it to see why)
+//      Cancelled   orange
 //      Stopped     cleared with Clear objects before it ended
-//    Each prompt has its engine label: TRELLIS or TRELLIS.2 (as the server reports), mock, saved ...
+//    A prompt that ended with missing objects (e.g. the GPU ran out of memory) gets a retry button: it sends the
+//    prompt again; with the board unchanged the server reuses the objects it made and makes only the missing ones.
+//    Each prompt has its engine label: TRELLIS or TRELLIS.2 (as the server reports), mock ...
 //    With two servers (TRELLIS and TRELLIS.2), change the server address in the prompt bar (debug mode, L) between
 //    prompts: each prompt keeps the address it was queued with.
-//  - Saved scenes: the scenes saved in the project (Assets/Generated/Runs), listed by prompt text with the engine
-//    and the time, newest first. Click one to show it again (queued like a prompt; no server needed).
+//  - Saved scenes (button): the scenes saved in the project (Assets/Generated/Runs), listed by prompt text with the
+//    engine and the time, newest first. Click one to show it again (no server; not a queue entry; only when nothing
+//    is generating).
 // The mouse must be free to click (Esc). PromptBar adds this component by itself (autoAddQueuePanel).
 
 using System.Collections.Generic;
@@ -22,8 +29,8 @@ public class PromptQueuePanel : MonoBehaviour
     public GenerationClient client;
     [Tooltip("Show the panel")]
     public bool show = true;
-    [Tooltip("Most queue rows shown (the newest; older ones are counted above them)")]
-    public int maxRows = 8;
+    [Tooltip("Most queue rows shown: the waiting and generating prompts, then the latest finished ones")]
+    public int maxRows = 3;
     [Tooltip("Panel width at 1080p (scaled with the screen height)")]
     public float width = 400f;
 
@@ -33,7 +40,9 @@ public class PromptQueuePanel : MonoBehaviour
     readonly object savedKey = new object();   // second ScreenUi area: the saved-scene list
     Vector2 scroll;
     bool savedOpen;
-    GUIStyle box, title, small, rowText, rowButton, button, right;
+    string flash;           // why the last click did nothing (queue full, busy), shown for a few seconds
+    float flashUntil;
+    GUIStyle box, title, small, rowText, rowButton, rowBox, rowClick, button, right;
     Texture2D boxBg, rowBg, rowHoverBg;
     Font font;
     float styleScale;
@@ -63,6 +72,7 @@ public class PromptQueuePanel : MonoBehaviour
             case "Done": return "#7CE38B";
             case "Failed": return "#FF7A7A";
             case "Waiting": return "#C8C8C8";
+            case "Cancelled": return "#E8A060";
             default: return "#8C8C8C";   // Stopped
         }
     }
@@ -95,19 +105,18 @@ public class PromptQueuePanel : MonoBehaviour
         float w = Mathf.Min(width * s, Screen.width * 0.42f);
         float pad = 8f * s, row = 24f * s, gap = 2f * s, line = 20f * s, margin = 12f * s;
 
-        List<GenerationClient.QueuedPrompt> queue = client.Queue;
-        int first = Mathf.Max(0, queue.Count - Mathf.Max(1, maxRows));
-        int rows = Mathf.Max(1, queue.Count - first);
-        float h = pad + line + gap + (first > 0 ? line : 0f) + rows * (row + gap) + line + pad;
+        List<GenerationClient.QueuedPrompt> shown = Rows();
+        int rows = Mathf.Max(1, shown.Count);
+        float h = pad + line + gap + rows * (row + gap) + line + pad;
         var panel = new Rect(Screen.width - w - margin, Screen.height - h - 16f, w, h);
         ReservedWidth = w + margin;
         ScreenUi.Set(this, panel);
         GUI.Box(panel, GUIContent.none, box);
 
         float x = panel.x + pad, y = panel.y + pad, iw = w - 2f * pad;
-        int waiting = 0;
-        foreach (var q in queue) if (q.state == "Waiting") waiting++;
-        GUI.Label(new Rect(x, y, iw * 0.6f, line), "Prompt queue" + (waiting > 0 ? "  <color=#C8C8C8>(" + waiting + " waiting)</color>" : ""), title);
+        int active = client.ActiveCount, cap = Mathf.Max(1, client.maxQueue);
+        GUI.Label(new Rect(x, y, iw * 0.62f, line), "Prompt queue  " + (client.QueueFull
+            ? "<color=#FF7A7A>" + active + " / " + cap + " full</color>" : "<color=#C8C8C8>" + active + " / " + cap + "</color>"), title);
         List<GenerationClient.SavedScene> saved = client.SavedScenes();
         float bw = 150f * s;
         if (GUI.Button(new Rect(x + iw - bw, y, bw, line), (savedOpen ? "Hide saved" : "Saved scenes") + " (" + saved.Count + ")", button))
@@ -116,69 +125,120 @@ public class PromptQueuePanel : MonoBehaviour
             if (savedOpen) saved = client.SavedScenes(true);
         }
         y += line + gap;
-        if (first > 0)
-        {
-            GUI.Label(new Rect(x, y, iw, line), "+" + first + " earlier", small);
-            y += line;
-        }
 
-        string hint = queue.Count == 0 ? "Prompts wait here and run one after the other" : "Click a Done prompt to show it again";
-        if (queue.Count == 0)
+        string hint = shown.Count == 0 ? "Prompts wait here and run one after the other"
+                    : client.QueueFull ? "<color=#FF7A7A>Full: new prompts are not sent. Wait, or x to cancel one</color>"
+                    : "Click a Done prompt to show it again";
+        if (shown.Count == 0)
         {
             GUI.Label(new Rect(x, y, iw, row), "Empty. Enter: type a prompt", small);
             y += row + gap;
         }
-        for (int i = first; i < queue.Count; i++)
+        foreach (var q in shown)
         {
             string over;
-            bool removed = DrawEntry(queue[i], new Rect(x, y, iw, row), s, out over);
+            bool changed = DrawEntry(q, new Rect(x, y, iw, row), s, out over);
             if (over != null) hint = over;
-            if (removed) break;   // the list changed; drawn again next frame
+            if (changed) break;   // the list changed; drawn again next frame
             y += row + gap;
         }
+        if (flash != null && Time.unscaledTime < flashUntil) hint = "<color=#FF7A7A>" + flash + "</color>";
         GUI.Label(new Rect(x, panel.yMax - pad - line, iw, line), hint, small);
 
         if (savedOpen) DrawSaved(saved, panel, s);
         else ScreenUi.Clear(savedKey);
     }
 
-    // one queue row; true when it was taken out of the queue
+    // the rows: waiting and generating prompts, then the latest finished ones in the rows left (queue order)
+    List<GenerationClient.QueuedPrompt> Rows()
+    {
+        var queue = client.Queue;
+        int max = Mathf.Max(1, maxRows), active = 0;
+        foreach (var q in queue) if (q.state == "Waiting" || q.state == "Generating") active++;
+        int finishedRoom = Mathf.Max(0, max - active);
+        var keep = new HashSet<GenerationClient.QueuedPrompt>();
+        for (int i = queue.Count - 1; i >= 0; i--)
+        {
+            var q = queue[i];
+            bool isActive = q.state == "Waiting" || q.state == "Generating";
+            if (isActive || finishedRoom-- > 0) keep.Add(q);
+        }
+        var rows = new List<GenerationClient.QueuedPrompt>();
+        foreach (var q in queue) if (keep.Contains(q)) rows.Add(q);
+        while (rows.Count > max) rows.RemoveAt(0);   // more active prompts than rows (Max Rows < Max Queue): the newest
+        return rows;
+    }
+
+    void Flash(string text)
+    {
+        flash = string.IsNullOrEmpty(text) ? null : text;
+        flashUntil = Time.unscaledTime + 4f;
+    }
+
+    // one queue row; true when the queue changed
     bool DrawEntry(GenerationClient.QueuedPrompt q, Rect r, float s, out string hint)
     {
         hint = null;
         bool hover = r.Contains(Event.current.mousePosition);
         bool canShow = q.state == "Done" && q.saved != null;
-        if (canShow)
-        {
-            if (GUI.Button(r, GUIContent.none, rowButton)) client.LoadSavedScene(q.saved);
-        }
-        else GUI.Box(r, GUIContent.none, rowButton);
-
         float stateW = 84f * s, engineW = 80f * s, rightW = 44f * s;
+        bool incomplete = (q.state == "Done" || q.state == "Failed") && q.scene == null && q.total > 0 && q.ready < q.total;
+        float promptRight = incomplete ? 54f * s : 0f;   // room for the retry button
+
+        GUI.Box(r, GUIContent.none, rowBox);
+        // IMGUI gives a click to the first control drawn under the mouse: the row's click area leaves the retry
+        // button out
+        if (canShow && GUI.Button(new Rect(r.x, r.y, r.width - promptRight - (incomplete ? rightW : 0f), r.height),
+                                  GUIContent.none, rowClick) && client.LoadSavedScene(q.saved) == null)
+            Flash(client.LastRefusal);
         string state = q.state == "Generating" && q.scene != null ? "Loading" : q.state;
         GUI.Label(new Rect(r.x + 6f * s, r.y, stateW, r.height), "<color=" + StateColor(state) + ">" + state + "</color>", rowText);
         GUI.Label(new Rect(r.x + 6f * s + stateW, r.y, engineW, r.height), EngineTag(client.EngineOf(q)), rowText);
         float px = r.x + 6f * s + stateW + engineW;
-        GUI.Label(new Rect(px, r.y, r.xMax - rightW - px, r.height), q.prompt, rowText);
+        if (q.state == "Generating") promptRight = 30f * s;   // room for ready / total next to the x
+        GUI.Label(new Rect(px, r.y, r.xMax - rightW - promptRight - px, r.height), q.prompt, rowText);
 
         var rr = new Rect(r.xMax - rightW, r.y, rightW - 4f * s, r.height);
-        if (q.state == "Waiting")
+        if (incomplete)
         {
-            if (GUI.Button(new Rect(rr.xMax - r.height, r.y + 2f * s, r.height - 4f * s, r.height - 4f * s), "x", button))
+            var rb = new Rect(rr.x - 52f * s, r.y + 2f * s, 50f * s, r.height - 4f * s);
+            if (GUI.Button(rb, "retry", button))
             {
-                client.RemoveFromQueue(q);
+                if (client.Retry(q) == null) Flash(client.LastRefusal);
                 return true;
             }
-            if (hover) hint = "x: take it out of the queue";
+            if (rb.Contains(Event.current.mousePosition))
+            {
+                hint = "retry: send it again (board unchanged); only the " + (q.total - q.ready) + " missing object(s) are made";
+                hover = false;
+            }
         }
-        else if (q.total > 0 || q.state == "Generating")
-            GUI.Label(rr, q.ready + "/" + q.total, right);
+        if (q.state == "Waiting" || q.state == "Generating")
+        {
+            var xb = new Rect(rr.xMax - r.height + 4f * s, r.y + 2f * s, r.height - 4f * s, r.height - 4f * s);
+            if (q.state == "Generating")
+                GUI.Label(new Rect(xb.x - 72f * s, r.y, 68f * s, r.height), q.ready + "/" + q.total, right);
+            if (GUI.Button(xb, "x", button))
+            {
+                client.Cancel(q);
+                return true;
+            }
+            if (xb.Contains(Event.current.mousePosition))
+            {
+                hint = q.state == "Waiting" ? "x: cancel (it was not sent yet)"
+                     : "x: cancel; the server stops this job too, objects already shown stay";
+                hover = false;
+            }
+        }
+        else if (q.total > 0)
+            GUI.Label(rr, (incomplete ? "<color=#FF7A7A>" : "") + q.ready + "/" + q.total + (incomplete ? "</color>" : ""), right);
 
         if (hover)
         {
             if (q.state == "Failed") hint = "<color=#FF7A7A>" + Shorten(string.IsNullOrEmpty(q.error) ? "failed" : q.error, 90) + "</color>";
             else if (canShow) hint = "Click: show this scene again" + (q.scene == null ? "" : " (saved " + q.scene.when + ")");
-            else if (q.state == "Generating") hint = q.scene != null ? "Loading the saved scene" : "Generating; the next prompt starts when it is done";
+            else if (q.state == "Generating") hint = "Generating; the next prompt starts when it is done (x: cancel)";
+            else if (q.state == "Waiting") hint = "Waiting; it is sent when the prompt before it is done (x: cancel)";
         }
         return false;
     }
@@ -210,7 +270,7 @@ public class PromptQueuePanel : MonoBehaviour
         {
             var sc = saved[i];
             var r = new Rect(0f, i * (row + gap), cw, row);
-            if (GUI.Button(r, GUIContent.none, rowButton)) client.LoadSavedScene(sc);
+            if (GUI.Button(r, GUIContent.none, rowButton) && client.LoadSavedScene(sc) == null) Flash(client.LastRefusal);
             GUI.Label(new Rect(r.x + 6f * s, r.y, engineW, r.height), EngineTag(string.IsNullOrEmpty(sc.engine) ? "?" : sc.engine), rowText);
             GUI.Label(new Rect(r.x + 6f * s + engineW, r.y, r.width - engineW - whenW - 10f * s, r.height), sc.prompt, rowText);
             GUI.Label(new Rect(r.xMax - whenW - 4f * s, r.y, whenW, r.height), sc.when, right);
@@ -259,6 +319,10 @@ public class PromptQueuePanel : MonoBehaviour
         rowButton.hover.background = rowHoverBg;
         rowButton.active.background = rowHoverBg;
         rowButton.border = new RectOffset(0, 0, 0, 0);
+        rowBox = new GUIStyle(rowButton);       // a queue row's background
+        rowBox.hover.background = rowBg;
+        rowClick = new GUIStyle(rowButton);     // a queue row's click area: only the hover highlight
+        rowClick.normal.background = null;
 
         button = new GUIStyle(GUI.skin.button) { fontSize = Mathf.RoundToInt(12 * s) };
 

@@ -146,6 +146,7 @@ class Job:
         self.id, self.req, self.types = job_id, req, types
         self.lock = threading.Lock()
         self.status, self.message, self.error = "queued", "waiting for the worker", None
+        self.cancelled, self.proc = False, None   # POST /cancel; the FLUX / TRELLIS process running for it
         self.title, self.env = None, None
         self.created, self.started, self.finished = time.time(), None, None
         self.usage = None
@@ -197,6 +198,26 @@ class Job:
             self.notes.append(text)
         log(f"[{self.id}] note: {text}")
 
+    def cancel(self):
+        """Stops this job: a queued one is never started; a running one has its FLUX / TRELLIS process ended and stops
+        at its next step (pipeline.Cancelled). Objects not made yet become 'cancelled'."""
+        self.cancelled = True
+        p = self.proc
+        if p is not None and p.poll() is None:
+            p.terminate()
+            threading.Timer(5.0, lambda: p.poll() is None and p.kill()).start()
+        if self.status == "queued":
+            self.end_cancelled()
+
+    def end_cancelled(self):
+        with self.lock:
+            self.status, self.error = "cancelled", "cancelled by the client"
+            for o in self.objects.values():
+                if o["status"] not in ("done", "error"):
+                    o["status"], o["stage"], o["error"] = "cancelled", None, "cancelled by the client"
+            self.finished = time.time()
+        self.set_message("cancelled" + (f" after {self.finished - self.started:.0f} s" if self.started else " before it started"))
+
     def to_dict(self, base_url=""):
         with self.lock:
             objs = []
@@ -204,7 +225,7 @@ class Job:
                 o = dict(self.objects[t["id"]])
                 o["urls"] = {k: base_url + "/files/" + v for k, v in o["files"].items()}
                 objs.append(o)
-            done = sum(o["status"] in ("done", "error") for o in objs)
+            done = sum(o["status"] in ("done", "error", "cancelled") for o in objs)
             end = self.finished or time.time()
             return {"job_id": self.id, "request_id": self.req.get("request_id"), "run": self.req.get("run_name"),
                     "status": self.status, "engine": self.req.get("engine"),
@@ -262,6 +283,7 @@ class Server:
         self.jobs_lock = threading.Lock()
         self.counter = itertools.count(1)
         self.queue = queue.Queue()
+        self.cancel_early = set()   # message ids cancelled before their request arrived
         threading.Thread(target=self._worker, daemon=True).start()
 
     @staticmethod
@@ -354,25 +376,60 @@ class Server:
         with self.jobs_lock:
             self.jobs[job_id] = job
             self.order.append(job_id)
+            early = req["request_id"] in self.cancel_early   # cancelled before this request arrived
+            self.cancel_early.discard(req["request_id"])
+        if early:
+            job.cancel()
+            log(f"[{job_id}] message {req['request_id']} was cancelled before it arrived: not started")
+            return job
         self.queue.put(job)
         log(f"[{job_id}] queued: message {req['request_id']}, mode={req['mode']} prompt={req['prompt']!r} "
             f"types={[t['id'] for t in types]}")
         return job
 
+    def cancel(self, request_id=None, job_id=None):
+        """POST /cancel: the jobs of a message (and its follow-ups, <message id>-1 ...) or one job id. A message with no
+        job yet is remembered, so its request is not started when it arrives. Returns the job ids found."""
+        found = []
+        with self.jobs_lock:
+            for jid in self.order:
+                job = self.jobs[jid]
+                rid = job.req.get("request_id") or ""
+                if (job_id and jid == job_id) or (request_id and (rid == request_id or rid.startswith(request_id + "-"))):
+                    found.append(job)
+            if not found and request_id:
+                self.cancel_early.add(request_id)
+                if len(self.cancel_early) > 200:
+                    self.cancel_early.pop()
+        for job in found:
+            if job.status in ("queued", "running"):
+                job.cancel()
+        return [j.id for j in found]
+
     def _worker(self):
         while True:
             job = self.queue.get()
+            if job.cancelled:   # cancelled while it waited
+                continue
             job.status, job.started = "running", time.time()
             before = dict(self.client.usage)
             try:
                 pipeline.run_job(self, job)
+                if job.cancelled:   # cancelled after its last step
+                    raise pipeline.Cancelled()
                 failed = [o for o in job.objects.values() if o["status"] == "error"]
                 job.status = "error" if failed and len(failed) == len(job.objects) else "done"
                 if job.status == "error":
                     job.error = failed[0]["error"]
                 took = f" in {time.time() - job.started:.0f} s"
                 job.set_message(("finished" if job.status == "done" else "failed") + took)
+            except pipeline.Cancelled:
+                job.end_cancelled()
             except Exception as e:
+                if job.cancelled:   # an error caused by stopping its process
+                    job.end_cancelled()
+                    job.usage = {k: self.client.usage[k] - before.get(k, 0) for k in self.client.usage}
+                    continue
                 traceback.print_exc()
                 job.status, job.error = "error", f"{type(e).__name__}: {e}"
                 for o in job.objects.values():
@@ -490,7 +547,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "default_mode": "mock" if s.a.mock else s.a.default_mode,
                                     "modes": s.modes(), "model": s.client.model,
                                     "claude_backend": s.client.backend, "queue": s.queue.qsize(),
-                                    "engine": s.engine("layout")})
+                                    "engine": s.engine("layout"), "cancel": True})
         if path == "/jobs":
             with s.jobs_lock:
                 ids = s.order[-20:][::-1]
@@ -508,7 +565,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/jobs":
+        path = self.path.split("?", 1)[0]
+        m = re.match(r"^/jobs/(j\d+)/cancel$", path)
+        if path == "/cancel" or m:
+            return self._cancel(m.group(1) if m else None)
+        if path != "/jobs":
             return self._send(404, {"error": "not found"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -530,6 +591,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, d)
         except (ValueError, KeyError, TypeError) as e:
             log(f"   rejected: {e}")
+            return self._send(400, {"error": str(e)})
+
+
+    def _cancel(self, job_id):
+        """POST /cancel {"request_id": "<message id>"} (or {"job_id": ...}), or POST /jobs/<job id>/cancel."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            self._arrived(f" ({n} bytes)")
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            if not isinstance(body, dict):
+                raise ValueError("send a JSON object")
+            rid = clean_id(body.get("request_id")) if body.get("request_id") else None
+            job_id = job_id or body.get("job_id")
+            if not rid and not job_id:
+                raise ValueError("cancel needs request_id or job_id")
+            ids = self.srv.cancel(rid, job_id)
+            log(f"   cancel {rid or job_id} from {self.client_address[0]}: " +
+                (", ".join(ids) if ids else "no job yet (it is not started when it arrives)"))
+            return self._send(200, {"ok": True, "request_id": rid, "jobs": ids})
+        except (ValueError, TypeError) as e:
             return self._send(400, {"error": str(e)})
 
 

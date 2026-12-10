@@ -101,6 +101,19 @@ class GenError(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """The client cancelled the job (POST /cancel); the worker marks it cancelled."""
+
+
+CURRENT = {"job": None}   # the job the single worker thread runs now (run_jsonl registers its process there)
+
+
+def check_cancel(job=None):
+    job = job or CURRENT["job"]
+    if job is not None and getattr(job, "cancelled", False):
+        raise Cancelled()
+
+
 def key_of(*parts):
     raw = json.dumps(parts, ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
@@ -567,20 +580,31 @@ def save_shape(ctx, key, obj, warnings=None):
 # ---------------------------------------------------------------------------- step 2b: FLUX + TRELLIS
 
 def run_jsonl(cmd, env, cwd, log_path, on_record):
-    """Run a script that prints one JSON line per finished job; call on_record for each."""
+    """Run a script that prints one JSON line per finished job; call on_record for each.
+    The process is registered on the running job, so POST /cancel can stop it (then Cancelled is raised here)."""
+    job = CURRENT["job"]
+    check_cancel(job)
     with open(log_path, "a", encoding="utf-8") as log:
         log.write("\n$ " + " ".join(cmd) + "\n")
         log.flush()
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
                              errors="replace", cwd=cwd, env=env)
-        for line in p.stdout:
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    on_record(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
-        return p.wait()
+        if job is not None:
+            job.proc = p
+        try:
+            for line in p.stdout:
+                line = line.strip()
+                if line.startswith("{") and not getattr(job, "cancelled", False):
+                    try:
+                        on_record(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+            code = p.wait()
+        finally:
+            if job is not None:
+                job.proc = None
+        check_cancel(job)
+        return code
 
 
 def last_error(log_path, since=0):
@@ -802,16 +826,19 @@ def obj_key(mode, concept, req, t, engine="", item=None):
 
 
 def run_job(ctx, job):
+    CURRENT["job"] = job
     try:
         _generate(ctx, job)
     finally:
-        try:
-            deliver_all(ctx, job)
-        except Exception as e:   # never hide the generation error behind a delivery error
-            job.note(f"delivery failed: {type(e).__name__}: {e}")
-            for tid in (job.__dict__.get("pending") or {}):
-                if job.obj(tid)["status"] != "done":
-                    job.update_obj(tid, status="error", stage=None, error=f"delivery failed: {e}")
+        CURRENT["job"] = None
+        if not getattr(job, "cancelled", False):
+            try:
+                deliver_all(ctx, job)
+            except Exception as e:   # never hide the generation error behind a delivery error
+                job.note(f"delivery failed: {type(e).__name__}: {e}")
+                for tid in (job.__dict__.get("pending") or {}):
+                    if job.obj(tid)["status"] != "done":
+                        job.update_obj(tid, status="error", stage=None, error=f"delivery failed: {e}")
 
 
 def use_measured_env(ctx, job):
@@ -831,6 +858,7 @@ def _generate(ctx, job):
 
     # 1) the object list from the prompt, one item per block type, put on the blocks by where they stand
     plan = plan_objects(ctx, job, concept, types, use_cache)
+    check_cancel(job)
     job.set_scene(plan)
     if mode == "layout":
         use_measured_env(ctx, job)
@@ -878,9 +906,11 @@ def run_mock(ctx, job, concept, types, use_cache):
             finish(ctx, job, t["id"], cached=True,
                    **{f: meta[f] for f in ("kind", "label", "prompt", "files", "height_m", "image_prompt") if f in meta})
             continue
+        check_cancel(job)
         job.update_obj(t["id"], status="running")
         job.set_message(f"mock {t['id']}")
         time.sleep(ctx.mock_delay)
+        check_cancel(job)
         obj = mock_gen.mock_object(t["id"], t.get("role"), concept, req["cell_size"], req["max_height"])
         height = round(meshing.bounds(meshing.build(obj["parts"]))[1][2], 3)
         if mode == "mock":
@@ -1064,16 +1094,38 @@ def run_photoreal(ctx, job, concept, plan, todo):
     run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path)
 
 
+# errors worth a second try in a new TRELLIS process (GPU memory, CUDA, a crashed process)
+RETRY_ERRORS = ("out of memory", "cuda", "accelerator", "stopped")
+
+
 def run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path):
-    """TRELLIS image->3D for [(type, key)] whose <key>.png exists; finishes those objects (done / error)."""
+    """TRELLIS image->3D for [(type, key)] whose <key>.png exists; finishes those objects (done / error).
+    Objects that fail with a GPU error get one more try in a new process (fresh CUDA state, low-VRAM mode)."""
     if not drawn:
         return
+    failed = trellis_pass(ctx, job, plan, drawn, prompts, env, seed, log_path, "")
+    again = [(t, k) for t, k, err in failed if any(w in err.lower() for w in RETRY_ERRORS)]
+    if again:
+        ids = {t["id"] for t, _ in again}
+        first_err = next(err for t, _, err in failed if t["id"] in ids)
+        job.note(f"TRELLIS: {', '.join(sorted(ids))} failed ({first_err[:160]}); trying again in a new process")
+        for t, _ in again:
+            job.update_obj(t["id"], status="running", stage="mesh (second try)")
+        failed = [f for f in failed if f[0]["id"] not in ids] + \
+            trellis_pass(ctx, job, plan, again, prompts, dict(env, TRELLIS2_LOW_VRAM="1"), seed, log_path, "_retry")
+    for t, _, err in failed:
+        job.update_obj(t["id"], status="error", error="TRELLIS: " + err)
+
+
+def trellis_pass(ctx, job, plan, drawn, prompts, env, seed, log_path, suffix):
+    """One TRELLIS process for [(type, key)]; finishes the objects it makes. Returns [(type, key, error)] of the rest."""
     trellis_jobs = [{"image": os.path.join(ctx.files_dir, k + ".png"), "out": os.path.join(ctx.files_dir, k + ".glb"),
                      "seed": seed} for _, k in drawn]
-    path = os.path.join(ctx.logs_dir, job.id + "_trellis.json")
+    path = os.path.join(ctx.logs_dir, job.id + "_trellis" + suffix + ".json")
     ctx.save_json(path, trellis_jobs)
-    job.set_message(f"TRELLIS: {len(drawn)} mesh(es)")
+    job.set_message(f"TRELLIS: {len(drawn)} mesh(es)" + (" (second try)" if suffix else ""))
     seen = set()
+    errors = {}
 
     t0 = time.time()
 
@@ -1083,9 +1135,11 @@ def run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path):
         if rec.get("load_s"):
             job.note(f"timing: TRELLIS process start + model load {time.time() - t0 - (rec.get('gen_s') or 0) - (rec.get('export_s') or 0):.0f} s "
                      f"(load {rec['load_s']} s)")
+        if rec.get("fallback_pipeline"):
+            job.note(f"{t['id']}: out of GPU memory (peak {rec.get('oom_peak_gb')} GB); made with the "
+                     f"{rec['fallback_pipeline']} pipeline instead (less detail)")
         if rec.get("ok"):
             job.note(f"timing: TRELLIS {t['id']}: {rec.get('gen_s')} s 3D + {rec.get('export_s')} s texture bake / export")
-        if rec.get("ok"):
             item = plan["objects"][t["id"]]
             meta = {"kind": "glb", "label": item.get("label", ""), "prompt": item.get("prompt", ""),
                     "image_prompt": prompts.get(t["id"], ""), "height_m": item.get("height_m"),
@@ -1093,16 +1147,18 @@ def run_trellis(ctx, job, plan, drawn, prompts, env, seed, log_path):
             ctx.cache_put(k, meta)
             finish(ctx, job, t["id"], stage=None, seconds=rec.get("gen_s"), **meta)
         else:
-            job.update_obj(t["id"], status="error", error="TRELLIS: " + str(rec.get("error")))
+            errors[rec["index"]] = str(rec.get("error"))
+            job.note(f"{t['id']}: TRELLIS error: {errors[rec['index']][:300]}")
 
     start = log_size(log_path)
     run_jsonl([ctx.trellis_python, ctx.trellis_script, "--jobs", path], env,
               os.path.dirname(ctx.trellis_script), log_path, on_trellis)
     crash = None
-    for i, (t, _) in enumerate(drawn):
+    for i in range(len(drawn)):
         if i not in seen:
             crash = crash or last_error(log_path, start) or f"see logs/{job.id}.log"
-            job.update_obj(t["id"], status="error", error="TRELLIS stopped: " + crash)
+            errors[i] = "TRELLIS stopped: " + crash
+    return [(drawn[i][0], drawn[i][1], errors[i]) for i in sorted(errors)]
 
 
 # ---------------------------------------------------------------------------- layout mode
@@ -1116,6 +1172,19 @@ def run_layout(ctx, job, concept, plan, todo):
     script = os.path.join(os.path.dirname(ctx.flux_script), "layout_scene.py")
     out_dir = run_dir(ctx, job)
     prefix = req.get("request_id") or job.id     # pictures: <out>/runs/<run>/<message id>_layout.png, ..._scene.png ...
+    # an object picture cut out by an earlier run of the same prompt + board (its 3D step failed there, e.g. out of
+    # GPU memory) is used again: sending the same prompt again then only runs TRELLIS for the missing objects
+    reused = [] if req.get("no_cache") else \
+        [(t, k) for t, k in todo if os.path.isfile(os.path.join(ctx.files_dir, k + ".png"))
+         and os.path.getsize(os.path.join(ctx.files_dir, k + ".png")) > 0]
+    if reused:
+        job.note("object picture from an earlier run, 3D step only: " + ", ".join(t["id"] for t, _ in reused))
+        for t, _ in reused:
+            job.update_obj(t["id"], status="running", stage="mesh")
+        todo = [x for x in todo if x not in reused]
+        if not todo:
+            run_trellis(ctx, job, plan, reused, {}, env, seed, log_path)
+            return
     spec = {"prompt": concept, "scene_description": plan.get("scene_description", ""), "seed": seed,
             "rows": req["rows"], "cols": req["cols"], "cell": req["cell_size"], "max_height": req["max_height"],
             "out_dir": out_dir, "prefix": prefix, "marker": req.get("layout_marker") or "flat",
@@ -1137,7 +1206,7 @@ def run_layout(ctx, job, concept, plan, todo):
 
     by_id = {t["id"]: (t, k) for t, k in todo}
     prompts = {}
-    drawn = []
+    drawn = list(reused)
     failure = {"error": None}
 
     def on_rec(rec):

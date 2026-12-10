@@ -12,6 +12,8 @@
 //    line, settles on the floor and its colliders are on again (ObjectSettled). Put back on the same cell, it just
 //    settles. Blocks of the same type cannot be told apart: with two of them lifted, the last one lifted moves first.
 //  - The next prompt makes a new set of scene blocks; Clear objects (ClearRegistration) goes back to "every block".
+//  - While a scene is shown, a scene block whose type has no object in it (not in that scene, failed, cancelled) is a
+//    plain white cube (Scene Block Color), not its prefab or coloured cube, so nothing from an earlier scene stays.
 //
 // Turning: every object remembers how far it is turned about Y (SetYaw / Turn, e.g. from BlockRotator on a
 // DualSense). The angle stays when the object floats and moves, and when its type gets a new generated object.
@@ -57,6 +59,9 @@ public class BlockBoardSpawner : MonoBehaviour
 
     [Tooltip("Show a colored cube for ids without a prefab")]
     public bool cubeIfNoPrefab = true;
+    [Tooltip("Colour of a block that has no object in the current scene (a prompt or saved scene is shown and this " +
+             "block type got nothing: not in that scene, failed or cancelled)")]
+    public Color sceneBlockColor = new Color(0.95f, 0.95f, 0.95f, 1f);
 
     [Tooltip("Before a prompt: a lifted block keeps its turn this long (s) for the next block of the same type put down " +
              "(= the block was moved). 0 = until then")]
@@ -259,6 +264,21 @@ public class BlockBoardSpawner : MonoBehaviour
         if (template != null) generated[id] = template;
         else generated.Remove(id);
         RespawnType(id);
+    }
+
+    /// <summary>True while a scene (prompt or saved scene) is shown: block types without a generated object show a
+    /// plain cube in Scene Block Color instead of their prefab / coloured cube. GenerationClient sets it.</summary>
+    public bool ScenePlaceholders { get { return scenePlaceholders; } }
+    bool scenePlaceholders;
+
+    public void SetScenePlaceholders(bool on)
+    {
+        if (on == scenePlaceholders) return;
+        scenePlaceholders = on;
+        var ids = new HashSet<string>();
+        foreach (var p in atCell.Values) if (!generated.ContainsKey(p.id)) ids.Add(p.id);
+        foreach (var p in floating) if (!generated.ContainsKey(p.id)) ids.Add(p.id);
+        foreach (var id in ids) RespawnType(id);
     }
 
     /// <summary>Forget all generated objects and show the normal prefabs / cubes again.</summary>
@@ -540,6 +560,7 @@ public class BlockBoardSpawner : MonoBehaviour
     {
         GameObject g;
         if (generated.TryGetValue(id, out g) && g != null) return g;
+        if (scenePlaceholders) return null;   // a plain cube: this type has no object in the scene
         if (id == "?") return unknownPrefab;
         foreach (var p in prefabs)
             if (p != null && p.id == id) return p.prefab;
@@ -563,7 +584,7 @@ public class BlockBoardSpawner : MonoBehaviour
             go.transform.localScale = Vector3.one * (cellSize * 0.8f);
             lift = cellSize * 0.4f;
             var rend = go.GetComponent<Renderer>();
-            if (rend != null) rend.material.color = id == "?" ? Color.gray : ColorFor(id);
+            if (rend != null) rend.material.color = scenePlaceholders ? sceneBlockColor : id == "?" ? Color.gray : ColorFor(id);
         }
         else return null;
         return go;

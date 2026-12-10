@@ -24,7 +24,8 @@ Settings: a flag, or else an environment variable (genserver passes its environm
                                       | 1 (TRELLIS.2's low-VRAM mode: each model is on the GPU only while it runs; costs
                                       a few seconds of copying). On a 32 GB RTX 5090, 1024_cascade with all models on the
                                       GPU ran out of memory after sampling (measured), hence auto. On "out of memory" a
-                                      job is still retried once in low-VRAM mode by itself.
+                                      job is retried by itself: in low-VRAM mode if it was off, else with the 512
+                                      pipeline (smaller mesh, less detail; "fallback_pipeline" in its JSON line).
   --model         TRELLIS2_MODEL      Hugging Face repo or local folder (default microsoft/TRELLIS.2-4B)
   TRELLIS2_REPO: the TRELLIS.2 checkout (default: TRELLIS.2 next to this file)
   --weights       TRELLIS2_WEIGHTS    a folder with the weights downloaded as plain folders (hf download ... --local-dir),
@@ -38,7 +39,15 @@ Settings: a flag, or else an environment variable (genserver passes its environm
 
 One JSON line per job is printed on stdout (everything else goes to stderr), with the fields of run_trellis.py:
   {"index", "mode", "input", "out", "seed", "ok", "load_s", "gen_s", "export_s", "peak_vram_gb",
-   "vertices", "faces", "textured"}  plus  "pipeline", "attn", "rembg", "low_vram".
+   "vertices", "faces", "textured"}  plus  "pipeline", "attn", "rembg", "low_vram" (and "fallback_pipeline",
+   "oom_peak_gb" after running out of GPU memory).
+
+GPU memory: CuMesh (mesh simplification and remeshing in the export) allocates GPU memory with cudaMalloc itself,
+outside PyTorch's memory cache. PyTorch keeps the memory it used for sampling reserved, so before this script gave it
+back (torch.cuda.empty_cache) between sampling and export, a large object failed with "[CuMesh] CUDA error ... out of
+memory" although the GPU had room. That failed cudaMalloc also stayed behind as CUDA's last error, which PyTorch then
+reported at its first step of the NEXT object ("AcceleratorError: CUDA error: out of memory"), so one big object cost
+two. After a failure the script now clears that error (cuda_ok) before the next object.
   gen_s    = background removal + conditioning + sampling + decoding (pipeline.run)
   export_s = mesh simplification, remeshing, UV unwrapping, texture baking and the GLB write
 """
@@ -418,15 +427,40 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
 
-    def run_job(job, seed):
+    def free_gpu():
+        """PyTorch's cached GPU memory back to the driver, for CuMesh's own cudaMalloc (see the top of this file)."""
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def cuda_ok():
+        """Clears the CUDA error a failed object left behind and checks the GPU works. PyTorch raises a pending error
+        at its next kernel launch and clears it by reading it; False when the GPU keeps failing (the CUDA context is
+        broken: only a new process helps)."""
+        for _ in range(3):
+            try:
+                torch.zeros(1, device="cuda").add_(1)
+                torch.cuda.synchronize()
+                return True
+            except Exception as e:
+                print(f"clearing a CUDA error: {type(e).__name__}: {str(e).strip().splitlines()[0][:200]}", file=sys.stderr)
+        return False
+
+    def is_oom(e):
+        # torch.OutOfMemoryError (PyTorch's allocator), RuntimeError "[CuMesh] CUDA error ... out of memory",
+        # AcceleratorError "CUDA error: out of memory"
+        return isinstance(e, OOM) or "out of memory" in str(e).lower()
+
+    def run_job(job, seed, pipeline):
         image = Image.open(job["image"])
         image.load()
         t0 = time.perf_counter()
         with flash_attn_from_sdpa(attn == "sdpa"):
-            mesh = pipe.run(image, seed=seed, pipeline_type=args.pipeline)[0]
+            mesh = pipe.run(image, seed=seed, pipeline_type=pipeline)[0]
         torch.cuda.synchronize()
         t1 = time.perf_counter()
+        free_gpu()   # before CuMesh: the memory PyTorch reserved while sampling, for CuMesh's own allocations
         mesh.simplify(16777216)   # nvdiffrast limit (TRELLIS.2's example)
+        free_gpu()
         glb = o_voxel.postprocess.to_glb(
             vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
             attr_layout=mesh.layout, voxel_size=mesh.voxel_size, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
@@ -445,48 +479,62 @@ def main():
                 "vertices": int(len(glb.vertices)), "faces": int(len(glb.faces)), "textured": bool(textured)}
 
     first = True
+    broken = None   # set when the GPU did not recover from an error: the rest is left for a new process
     for i, job in todo:
         seed = int(job.get("seed", args.seed))
         rec = {"index": i, "mode": "image", "input": job["image"], "out": job["out"], "seed": seed, "ok": False,
                "load_s": round(load_s, 3) if first else 0.0, "pipeline": args.pipeline, "attn": attn}
-        if not first:
+        if not first and not broken:
             torch.cuda.reset_peak_memory_stats()
         first = False
         if pipe is None:
             last = load_err.strip().splitlines()[-1]
             rec["error"] = "pipeline load failed: " + last + hint(load_err)
+        elif broken:
+            rec["error"] = "not run: CUDA error on an earlier object (" + broken + ")"
         else:
-            oom = False
-            try:
-                rec.update(run_job(job, seed))
-                rec["ok"] = True
-            except OOM:
-                oom = not pipe.low_vram
-                if not oom:
-                    traceback.print_exc(file=sys.stderr)
-                    rec["error"] = "out of GPU memory (also in low-VRAM mode); try TRELLIS2_PIPELINE=512"
-            except Exception as e:
-                traceback.print_exc(file=sys.stderr)
-                rec["error"] = f"{type(e).__name__}: {e}" + hint(str(e))
-            if oom:   # outside the except block, so the failed attempt's tensors are freed first
-                rec["oom_peak_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 3)
-                print(f"out of GPU memory (peak {rec['oom_peak_gb']} GB allocated): switching to TRELLIS.2's "
-                      f"low-VRAM mode and trying again", file=sys.stderr)
-                to_low_vram()
-                torch.cuda.reset_peak_memory_stats()   # peak_vram_gb is then the retry's own
+            pipeline = args.pipeline
+            while True:
+                oom, msg = False, None
                 try:
-                    rec.update(run_job(job, seed))
+                    rec.update(run_job(job, seed, pipeline))
                     rec["ok"] = True
-                except Exception as e:
+                except Exception as e:   # only text is kept, so the failed attempt's tensors can be freed
                     traceback.print_exc(file=sys.stderr)
-                    rec["error"] = f"{type(e).__name__}: {e}"
+                    oom, msg = is_oom(e), (f"{type(e).__name__}: " + str(e).strip()).replace("\n", " ") + hint(str(e))
+                if rec["ok"]:
+                    break
+                recovered = cuda_ok()
+                free_gpu()
+                if not recovered:
+                    broken = msg[:200]
+                    rec["error"] = msg + " (the GPU did not recover; the rest of this batch needs a new process)"
+                    break
+                if not oom:
+                    rec["error"] = msg
+                    break
+                rec.setdefault("oom_peak_gb", round(torch.cuda.max_memory_allocated() / 2 ** 30, 3))
+                if not pipe.low_vram:
+                    print(f"out of GPU memory (peak {rec['oom_peak_gb']} GB allocated): switching to TRELLIS.2's "
+                          f"low-VRAM mode and trying again", file=sys.stderr)
+                    to_low_vram()
+                elif pipeline != "512":
+                    print(f"out of GPU memory with the {pipeline} pipeline in low-VRAM mode: trying again with the 512 "
+                          f"pipeline (smaller mesh, less detail)", file=sys.stderr)
+                    pipeline = rec["fallback_pipeline"] = "512"
+                else:
+                    rec["error"] = "out of GPU memory, also in low-VRAM mode with the 512 pipeline: " + msg
+                    break
+                torch.cuda.reset_peak_memory_stats()   # peak_vram_gb is then the retry's own
+            rec["pipeline"] = pipeline
         rec["rembg"] = used["rembg"]
         rec["low_vram"] = bool(pipe.low_vram) if pipe is not None else args.low_vram == "1"
-        rec["peak_vram_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 3)
+        if not broken:
+            rec["peak_vram_gb"] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 3)
         failed += not rec["ok"]
         emit(rec)
-        gc.collect()
-        torch.cuda.empty_cache()
+        if not broken:
+            free_gpu()
 
     sys.exit(1 if failed else 0)
 
