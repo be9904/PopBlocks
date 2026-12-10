@@ -175,7 +175,7 @@ public class BlockRotator : MonoBehaviour
 
     void OnGUI()
     {
-        if (panelAlpha <= 0.01f || selObject == null) return;
+        if (panelAlpha <= 0.01f || selObject == null || ScreenUi.Hidden) return;   // ScreenUi.Hidden: U
         Camera cam = View;
         if (cam == null) return;
         SetupStyles();

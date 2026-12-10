@@ -237,7 +237,7 @@ public class BoardDebugWindow : MonoBehaviour
             else if (ev.type == EventType.KeyUp) imguiKeyDown = false;
         }
 
-        if (!DebugMode.On)
+        if (!DebugMode.On || ScreenUi.Hidden)   // ScreenUi.Hidden: U (all UI off; debug mode stays on)
         {
             ScreenUi.Clear(this);
             return;

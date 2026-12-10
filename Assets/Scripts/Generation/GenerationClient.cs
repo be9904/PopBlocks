@@ -26,7 +26,13 @@
 // address and mode that were set when it was queued (so two servers, e.g. TRELLIS and TRELLIS.2, can take turns).
 // The queue starts empty in every Play session and holds at most Max Queue prompts waiting or generating; more are
 // refused and not sent. Cancel stops a waiting prompt (it is never sent) or the generating one (its server job too,
-// POST /cancel). Showing a saved scene is not a queue entry; it works when nothing is generating.
+// POST /cancel).
+// Background generation (any mode or server): a saved scene (or a finished prompt) can be shown while a prompt is
+// generating. The prompt then goes on out of sight: its objects are made, saved and kept, but the board keeps showing
+// the chosen scene, and the prompts after it also run out of sight until the queue is empty. ShowEntry on a Done
+// prompt shows its objects at once (kept in memory; older ones load from the project), ShowEntry on the generating
+// prompt shows it live again. Inside: two SceneStates, view (what the board shows) and work (what the running prompt
+// fills); they are the same object while a prompt is watched live.
 // A new scene (prompt or saved scene) starts empty: the previous scene's objects go, and block types without an object
 // in the new scene show a plain white cube (BlockBoardSpawner.SetScenePlaceholders).
 // Only one job runs at a time; a new prompt replaces the old one.
@@ -80,6 +86,7 @@ public class GenerationClient : MonoBehaviour
         public int ready, total;
         public SavedScene scene;   // set: show this saved scene again instead of generating
         public SavedScene saved;   // where its objects are saved (Done), to show it again
+        [NonSerialized] internal object result;   // its SceneState when it finished out of sight (shown at once)
     }
 
     /// <summary>A scene saved in the project (a message in Assets/Generated/Runs/&lt;run&gt;), listed by its prompt text.</summary>
@@ -191,16 +198,18 @@ public class GenerationClient : MonoBehaviour
 
     public string Status { get; private set; }
     public bool IsBusy { get { return running != null; } }
-    public string CurrentPrompt { get; private set; }
-    /// <summary>Id of the current prompt message, e.g. p1208-213405. Sent to the server and put on the objects it makes.</summary>
-    public string CurrentMessageId { get; private set; }
-    public string Title { get; private set; }
+    /// <summary>Prompt of the scene the board shows.</summary>
+    public string CurrentPrompt { get { return view.prompt; } }
+    /// <summary>Message id of the shown scene, e.g. p1208-213405 (sent to the server and put on the objects it makes).</summary>
+    public string CurrentMessageId { get { return view.messageId; } }
+    public string Title { get { return view.title; } }
     public Color? FloorColor { get; private set; }
     public Color? WallColor { get; private set; }
     public string LastJobId { get; private set; }
-    public List<ObjectInfo> Objects { get { return objects; } }
-    /// <summary>What makes the current scene's objects, as the server says: TRELLIS, TRELLIS.2, mock ...</summary>
-    public string CurrentEngine { get; private set; }
+    /// <summary>The objects of the scene the board shows.</summary>
+    public List<ObjectInfo> Objects { get { return view.objects; } }
+    /// <summary>What made the shown scene's objects, as the server says: TRELLIS, TRELLIS.2, mock ...</summary>
+    public string CurrentEngine { get { return view.engine; } }
     /// <summary>All prompts of this Play session, in order (the queue and its history).</summary>
     public List<QueuedPrompt> Queue { get { return queue; } }
     /// <summary>The prompt being generated or shown now, or null.</summary>
@@ -220,11 +229,61 @@ public class GenerationClient : MonoBehaviour
     /// <summary>Why the last Enqueue / Retry / LoadSavedScene was refused (queue full, busy).</summary>
     public string LastRefusal { get; private set; }
 
-    /// <summary>The prompt whose objects are shown (running, or the last one that ended), or null.</summary>
-    public QueuedPrompt ShownEntry { get { return current ?? (string.IsNullOrEmpty(CurrentPrompt) ? null : lastEnded); } }
+    /// <summary>The prompt (or saved scene) the board shows, or null.</summary>
+    public QueuedPrompt ShownEntry { get { return view.entry; } }
+    /// <summary>The prompt generating out of sight (the board shows another scene), or null.</summary>
+    public QueuedPrompt BackgroundEntry { get { return current != null && work != view ? current : null; } }
+
+    /// <summary>True when ShowEntry can show this prompt: the generating one (live again) or a Done one.</summary>
+    public bool CanShow(QueuedPrompt q)
+    {
+        if (q == null) return false;
+        if (q == current) return work != view;
+        return q.state == "Done" && (q.result != null || q.saved != null) && view.entry != q;
+    }
+
+    /// <summary>Shows a prompt's scene on the board: the generating one live again, a Done one from memory (or from
+    /// the project). A prompt that is generating out of sight goes on.</summary>
+    public bool ShowEntry(QueuedPrompt q)
+    {
+        if (!CanShow(q)) return false;
+        if (q == current)   // watch it live again
+        {
+            ShowView(work);
+            followLive = true;
+            if (logServerMessages) Debug.Log("[Generation] showing \"" + q.prompt + "\" live again");
+            return true;
+        }
+        var kept = q.result as SceneState;
+        if (kept != null)
+        {
+            if (current != null && work == view) Detach();
+            q.result = null;   // the board owns it now
+            ShowView(kept);
+            if (logServerMessages) Debug.Log("[Generation] showing \"" + q.prompt + "\" (made " + (current != null ? "while another prompt generates" : "out of sight") + ")");
+            return true;
+        }
+        return LoadSavedScene(q.saved) != null;
+    }
+
+    // a scene: its objects, their templates and the scene's look. view = on the board, work = filled by the running prompt
+    class SceneState
+    {
+        public readonly List<ObjectInfo> objects = new List<ObjectInfo>();
+        public readonly Dictionary<string, GameObject> templates = new Dictionary<string, GameObject>();
+        public readonly Dictionary<string, string> templatePrompt = new Dictionary<string, string>();
+        public string prompt, messageId, title, engine;
+        public Color? floor, wall;
+        public QueuedPrompt entry;
+    }
+
+    SceneState view = new SceneState(), work;
+    bool followLive = true;   // a prompt that starts is shown live (false: the board shows something else)
+    Coroutine viewLoading;     // a saved scene loading onto the board (beside a running prompt)
+    int viewGen;
 
     readonly List<QueuedPrompt> queue = new List<QueuedPrompt>();
-    QueuedPrompt current, lastEnded;
+    QueuedPrompt current;
     readonly Dictionary<string, string> engineOfServer = new Dictionary<string, string>();   // url -> /health engine
     readonly HashSet<string> probing = new HashSet<string>();
     readonly HashSet<string> reachable = new HashSet<string>(), unreachable = new HashSet<string>();   // last /health
@@ -276,11 +335,8 @@ public class GenerationClient : MonoBehaviour
     List<SavedScene> savedScenes;
     bool savedScenesDirty = true;
 
-    readonly Dictionary<string, GameObject> templates = new Dictionary<string, GameObject>();
     readonly Dictionary<GameObject, List<UnityEngine.Object>> lookAssets = new Dictionary<GameObject, List<UnityEngine.Object>>();
-    readonly Dictionary<string, string> templatePrompt = new Dictionary<string, string>();
     readonly HashSet<string> waitingTypes = new HashSet<string>();
-    readonly List<ObjectInfo> objects = new List<ObjectInfo>();
     ShapeMaterials materials;
     Transform templateRoot;
     Coroutine running;
@@ -333,7 +389,7 @@ public class GenerationClient : MonoBehaviour
     public GameObject GetTemplate(string id)
     {
         GameObject g;
-        return templates.TryGetValue(id, out g) ? g : null;
+        return view.templates.TryGetValue(id, out g) ? g : null;
     }
 
     float CellSize
@@ -355,6 +411,7 @@ public class GenerationClient : MonoBehaviour
         holder.transform.SetParent(transform, false);
         holder.SetActive(false);   // templates stay hidden; the spawner shows copies on the cells
         templateRoot = holder.transform;
+        work = view;
     }
 
     void OnEnable()
@@ -395,9 +452,10 @@ public class GenerationClient : MonoBehaviour
     void OnPlaced(BlockEvent e)
     {
         if (spawner != null && spawner.RegisteredOnly) return;   // not a block of this scene: shows nothing
-        if (!generateNewTypes || string.IsNullOrEmpty(CurrentPrompt) || e.id == "?" || string.IsNullOrEmpty(e.id)) return;
+        if (work != view) return;   // the board shows another scene than the one being made
+        if (!generateNewTypes || string.IsNullOrEmpty(work.prompt) || e.id == "?" || string.IsNullOrEmpty(e.id)) return;
         string p;
-        if (templatePrompt.TryGetValue(e.id, out p) && p == CurrentPrompt) return;   // already has this style
+        if (work.templatePrompt.TryGetValue(e.id, out p) && p == work.prompt) return;   // already has this style
         if (IsPending(e.id)) return;
         waitingTypes.Add(e.id);
         if (running == null) StartFollowUp();
@@ -405,7 +463,7 @@ public class GenerationClient : MonoBehaviour
 
     bool IsPending(string id)
     {
-        foreach (var o in objects)
+        foreach (var o in work.objects)
             if (o.id == id && (o.status == "pending" || o.status == "running")) return true;
         return waitingTypes.Contains(id);
     }
@@ -427,20 +485,67 @@ public class GenerationClient : MonoBehaviour
         return AddToQueue(q);
     }
 
-    /// <summary>Shows a saved scene (from SavedScenes, or a Done prompt) again, at once. Not a queue entry, so it
-    /// takes no queue place; refused (null, LastRefusal) while a prompt is generating.</summary>
+    /// <summary>Shows a saved scene (from SavedScenes, or a Done prompt) on the board, from the project. Not a queue
+    /// entry. A prompt that is generating goes on out of sight (see ShowEntry to watch it again).</summary>
     public QueuedPrompt LoadSavedScene(SavedScene scene)
     {
         if (scene == null || string.IsNullOrEmpty(scene.folder)) return null;
-        if (current != null || running != null)
-        {
-            LastRefusal = "a prompt is generating: wait, or cancel it, to show a saved scene";
-            Debug.LogWarning("[Generation] saved scene \"" + scene.prompt + "\" not shown: " + LastRefusal);
-            return null;
-        }
-        var q = new QueuedPrompt { prompt = scene.prompt, serverUrl = serverUrl, mode = Mode.mock, engine = scene.engine ?? "", scene = scene };
-        StartPrompt(q);
+        if (current != null && work == view) Detach();   // the prompt goes on out of sight
+        if (current == null && running != null) CancelRunning();   // a follow-up of the scene that leaves the board
+        var s = new SceneState { prompt = scene.prompt, messageId = NewMessageId(), engine = scene.engine ?? "",
+                                 title = string.IsNullOrEmpty(scene.title) ? scene.prompt : scene.title,
+                                 floor = ParseHex(scene.floor), wall = ParseHex(scene.wall) };
+        var q = new QueuedPrompt { prompt = scene.prompt, serverUrl = serverUrl, mode = Mode.mock, engine = scene.engine ?? "",
+                                   scene = scene, state = "Generating", messageId = s.messageId };
+        s.entry = q;
+        ShowView(s);
+        if (logServerMessages && current != null)
+            Debug.Log("[Generation] showing the saved scene \"" + scene.prompt + "\"; \"" + current.prompt + "\" goes on in the background");
+        StartSavedRun(scene.folder, null, scene, s, false);
         return q;
+    }
+
+    // the running prompt leaves the board: it keeps its own scene (objects stay, hidden), the board gets a new one
+    void Detach()
+    {
+        if (spawner != null) spawner.ClearGeneratedPrefabs();   // its templates stay, the cells go back to cubes
+        view = new SceneState();
+        followLive = false;
+    }
+
+    // a scene goes onto the board: the one shown before goes (unless the running prompt still fills it)
+    void ShowView(SceneState s)
+    {
+        CancelViewLoad();
+        bool jobRunning = current != null || running != null;
+        if (view != s && !(jobRunning && view == work)) DestroyScene(view);
+        else if (spawner != null) spawner.ClearGeneratedPrefabs();
+        view = s;
+        if (!jobRunning) work = view;   // follow-ups (block types placed later) belong to the scene on the board
+        if (spawner != null)
+        {
+            spawner.SetScenePlaceholders(true);
+            spawner.RegisterBoard();
+            foreach (var kv in s.templates) spawner.SetGeneratedPrefab(kv.Key, kv.Value);
+        }
+        SetSceneColors(s.floor, s.wall);
+    }
+
+    // its templates go (from the board too when it is shown)
+    void DestroyScene(SceneState s)
+    {
+        if (s == null) return;
+        if (s == view && spawner != null) spawner.ClearGeneratedPrefabs();
+        foreach (var g in s.templates.Values) DestroyTemplate(g);
+        s.templates.Clear();
+        s.templatePrompt.Clear();
+    }
+
+    void CancelViewLoad()
+    {
+        viewGen++;
+        if (viewLoading != null) StopCoroutine(viewLoading);
+        viewLoading = null;
     }
 
     /// <summary>Cancels a prompt. Waiting: it leaves the queue (it was never sent). Generating: it stops now, the server
@@ -469,7 +574,7 @@ public class GenerationClient : MonoBehaviour
         string baseUrl = JobBaseUrl, rid = q != null ? q.messageId : null;
         CancelRunning();
         waitingTypes.Clear();
-        foreach (var o in objects)
+        foreach (var o in work.objects)
             if (o.status == "pending" || o.status == "running") { o.status = "cancelled"; o.error = why; }
         EndEntry(state, why);
         if (server && !string.IsNullOrEmpty(rid) && Application.isPlaying) StartCoroutine(SendCancel(baseUrl, rid));
@@ -566,6 +671,9 @@ public class GenerationClient : MonoBehaviour
             return null;
         }
         LastRefusal = null;
+        bool idle = current == null && running == null;
+        foreach (var x in queue) idle &= x.state != "Waiting";
+        if (idle) followLive = true;   // a new prompt while nothing runs: shown live (it replaces the scene on the board)
         queue.Add(q);
         if (q.scene == null && (q.mode == Mode.layout || q.mode == Mode.photoreal))
         {
@@ -587,11 +695,11 @@ public class GenerationClient : MonoBehaviour
         if (current != null)
         {
             int ready = 0;
-            foreach (var o in objects) if (o.status == "loaded") ready++;
+            foreach (var o in work.objects) if (o.status == "loaded") ready++;
             current.ready = ready;
-            current.total = objects.Count;
+            current.total = work.objects.Count;
             if (running == null && waitingTypes.Count == 0 && current.state == "Generating")   // ended without a result
-                EndEntry(objects.Count > 0 && ready > 0 ? "Done" : "Failed", ready > 0 ? null : Status);
+                EndEntry(work.objects.Count > 0 && ready > 0 ? "Done" : "Failed", ready > 0 ? null : Status);
         }
         if (current == null && running == null && waitingTypes.Count == 0) StartNext();
     }
@@ -604,28 +712,30 @@ public class GenerationClient : MonoBehaviour
 
     void StartPrompt(QueuedPrompt q)
     {
+        CancelRunning();   // a follow-up of the scene before
         current = q;
         q.state = "Generating";
         activeMode = q.mode;
         activeBaseUrl = NormalizeUrl(string.IsNullOrEmpty(q.serverUrl) ? serverUrl : q.serverUrl);
-        CurrentPrompt = q.prompt;
-        CurrentMessageId = NewMessageId();
-        q.messageId = CurrentMessageId;
-        CurrentEngine = q.engine ?? "";
-        Title = null;
+        q.messageId = NewMessageId();
         currentRun = null;   // set by the server's answer
         followUps = 0;
         styleJobId = null;
         waitingTypes.Clear();
-        ClearTemplates();   // nothing of the previous scene stays; blocks without an object in this one are white
-        if (spawner != null)
+        var s = new SceneState { prompt = q.prompt, messageId = q.messageId, engine = q.engine ?? "", entry = q };
+        if (followLive)
         {
-            spawner.SetScenePlaceholders(true);
-            spawner.RegisterBoard();   // the blocks on the board now are this scene's blocks
+            // shown live: nothing of the previous scene stays; blocks without an object in this one are white.
+            // The colours stay until the server sends the new ones.
+            s.floor = view.floor;
+            s.wall = view.wall;
+            work = s;
+            ShowView(s);
         }
+        else work = s;   // out of sight: the board keeps showing what the user chose
         if (q.scene != null)
         {
-            StartSavedRun(q.scene.folder, null, q.scene);   // a saved scene again, no server
+            StartSavedRun(q.scene.folder, null, q.scene, work, true);
             return;
         }
         var ids = new List<string>();
@@ -635,7 +745,7 @@ public class GenerationClient : MonoBehaviour
         if (activeMode == Mode.mock && !string.IsNullOrEmpty(mockRunFolder))
         {
             q.saved = new SavedScene { folder = AssetFolder(mockRunFolder), prompt = q.prompt, engine = "" };
-            StartSavedRun(mockRunFolder, ids, null);   // mock: the objects of a saved run, no server
+            StartSavedRun(mockRunFolder, ids, null, work, true);   // mock: the objects of a saved run, no server
             return;
         }
         StartJob(ids, false);
@@ -647,23 +757,48 @@ public class GenerationClient : MonoBehaviour
         if (current == null) return;
         var q = current;
         current = null;
-        lastEnded = q;
         int ready = 0;
-        foreach (var o in objects) if (o.status == "loaded") ready++;
+        foreach (var o in work.objects) if (o.status == "loaded") ready++;
         q.ready = ready;
-        q.total = objects.Count;
+        q.total = work.objects.Count;
         if (state == "Done" && ready == 0 && q.total > 0) { state = "Failed"; error = error ?? "no object could be loaded"; }
         q.state = state;
         q.error = error;
         if (q.scene != null) q.saved = q.scene;
-        if (state == "Done" && q.scene == null) WriteSceneRecord(q);
+        if (state == "Done" && q.scene == null) WriteSceneRecord(q, work);
         if (q.saved != null && string.IsNullOrEmpty(q.saved.engine)) q.saved.engine = q.engine;
+        if (work != view)   // made out of sight: kept to be shown at once (ShowEntry), else it goes
+        {
+            if (state == "Done") KeepResult(q, work);
+            else DestroyScene(work);
+            work = view;
+            bool waiting = false;
+            foreach (var x in queue) waiting |= x.state == "Waiting";
+            if (!waiting) followLive = true;   // the queue is done: the next prompt sent is shown live
+            if (logServerMessages) Debug.Log("[Generation] \"" + q.prompt + "\" " + state.ToLowerInvariant() + " out of sight" + (state == "Done" ? ": click it in the queue to show it" : ""));
+        }
         for (int i = 0; queue.Count > 30 && i < queue.Count; )   // keep the history short (active ones stay)
         {
-            if (queue[i].state != "Waiting" && queue[i].state != "Generating") queue.RemoveAt(i);
+            if (queue[i].state != "Waiting" && queue[i].state != "Generating") { DropResult(queue[i]); queue.RemoveAt(i); }
             else i++;
         }
         savedScenesDirty = true;
+    }
+
+    // a prompt made out of sight keeps its objects in memory (the newest Keep Results; older ones load from the project)
+    void KeepResult(QueuedPrompt q, SceneState s)
+    {
+        q.result = s;
+        int kept = 0;
+        for (int i = queue.Count - 1; i >= 0; i--)
+            if (queue[i].result != null && ++kept > 3) DropResult(queue[i]);
+    }
+
+    void DropResult(QueuedPrompt q)
+    {
+        var s = q.result as SceneState;
+        q.result = null;
+        if (s != null && s != view && s != work) DestroyScene(s);
     }
 
     // ------------------------------------------------------------ saved runs
@@ -691,9 +826,12 @@ public class GenerationClient : MonoBehaviour
 #endif
     }
 
-    void StartSavedRun(string folder, List<string> ids, SavedScene scene)
+    // isJob: a prompt in mock mode (fills work, runs as the queue's job); else a saved scene onto the board (view),
+    // which can load while a prompt generates out of sight
+    void StartSavedRun(string folder, List<string> ids, SavedScene scene, SceneState s, bool isJob)
     {
-        CancelRunning();
+        if (isJob) CancelRunning();
+        else CancelViewLoad();
         folder = AssetFolder(folder);
         string only = scene != null ? scene.messageId : null;   // null = the newest file of each block type
         if (ids == null)
@@ -701,35 +839,67 @@ public class GenerationClient : MonoBehaviour
             ids = new List<string>(SavedRunFiles(folder, only).Keys);
             ids.Sort();
         }
-        currentRequestId = CurrentMessageId;
-        objects.Clear();
-        foreach (var id in ids) objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending", messageId = currentRequestId });
-        if (scene != null)
+        if (isJob) currentRequestId = s.messageId;
+        s.objects.Clear();
+        foreach (var id in ids) s.objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending", messageId = s.messageId });
+        if (scene != null && isJob)
         {
-            Title = string.IsNullOrEmpty(scene.title) ? scene.prompt : scene.title;
-            SetSceneColors(ParseHex(scene.floor), ParseHex(scene.wall));
+            s.title = string.IsNullOrEmpty(scene.title) ? scene.prompt : scene.title;
+            s.floor = ParseHex(scene.floor);
+            s.wall = ParseHex(scene.wall);
+            if (s == view) SetSceneColors(s.floor, s.wall);
         }
-        running = StartCoroutine(LoadRun(folder, ids, generation, only));
+        if (isJob) running = StartCoroutine(LoadRun(folder, ids, generation, only, s, true));
+        else viewLoading = StartCoroutine(LoadRun(folder, ids, viewGen, only, s, false));
     }
 
-    IEnumerator LoadRun(string folder, List<string> ids, int gen, string only)
+    bool Alive(int gen, bool isJob) { return isJob ? gen == generation : gen == viewGen; }
+
+    // the status line follows the running prompt; a saved scene loading beside it does not take it over
+    void SetStatus(string text, bool isJob)
+    {
+        if (isJob || current == null) Status = text;
+    }
+
+    // a saved scene on the board finished loading
+    void EndView(SceneState s, string state, string error)
+    {
+        var q = s.entry;
+        if (q == null) return;
+        int ready = 0;
+        foreach (var o in s.objects) if (o.status == "loaded") ready++;
+        q.ready = ready;
+        q.total = s.objects.Count;
+        q.state = state;
+        q.error = error;
+        q.saved = q.scene;
+    }
+
+    IEnumerator LoadRun(string folder, List<string> ids, int gen, string only, SceneState s, bool isJob)
     {
         string run = Path.GetFileName(folder);
-        if (string.IsNullOrEmpty(Title)) Title = run;
-        Status = "loading the saved run " + run;
+        if (string.IsNullOrEmpty(s.title)) s.title = run;
+        SetStatus("loading the saved run " + run, isJob);
         if (logServerMessages) Debug.Log("[Generation] loading saved objects from " + folder + (only != null ? " (message " + only + ")" : "") + " (no server)");
-        if (Started != null) Started(CurrentPrompt);
+        if (isJob && Started != null) Started(s.prompt);
         Dictionary<string, string> messageOf;
         var files = SavedRunFiles(folder, out messageOf, only);
         if (files.Count == 0)
         {
-            Fail("no .glb / .fbx in " + folder + " (Generation Client > Mock Run Folder, or Load saved run...)", gen);
+            string why = "no .glb / .fbx in " + folder + " (Generation Client > Mock Run Folder, or Load saved run...)";
+            if (isJob) Fail(why, gen);
+            else
+            {
+                Debug.LogWarning("[Generation] " + why);
+                EndView(s, "Failed", why);
+                viewLoading = null;
+            }
             yield break;
         }
         int loaded = 0;
         foreach (string id in ids)
         {
-            ObjectInfo info = objects.Find(o => o.id == id);
+            ObjectInfo info = s.objects.Find(o => o.id == id);
             string path;
             if (!files.TryGetValue(id, out path))
             {
@@ -758,7 +928,7 @@ public class GenerationClient : MonoBehaviour
                 if (data != null)
                 {
                     yield return GlbObjectLoader.Load(data, path, templateRoot, (go, err) => { model = go; error = err; });
-                    if (gen != generation) { if (model != null) Destroy(model); yield break; }
+                    if (!Alive(gen, isJob)) { if (model != null) Destroy(model); yield break; }
                 }
             }
             if (model == null)
@@ -777,21 +947,32 @@ public class GenerationClient : MonoBehaviour
                                                       height > 0f ? height : savedDefaultHeight);
             info.assetPath = path;
             info.heightM = height;
-            if (string.IsNullOrEmpty(CurrentEngine))
+            if (string.IsNullOrEmpty(s.engine))
             {
-                CurrentEngine = EngineOfFile(Path.Combine(ProjectRoot(), path));
-                if (current != null) current.engine = CurrentEngine;
+                s.engine = EngineOfFile(Path.Combine(ProjectRoot(), path));
+                if (isJob && current != null) current.engine = s.engine;
+                if (s.entry != null && string.IsNullOrEmpty(s.entry.engine)) s.entry.engine = s.engine;
             }
-            InstallTemplate(info, template, prompt, fbx ? "fbx" : "glb", path, path, "saved run");
+            InstallTemplate(info, template, prompt, fbx ? "fbx" : "glb", path, path, "saved run", s);
             loaded++;
-            Status = "loading the saved run " + run + ": " + loaded + " / " + ids.Count;
+            SetStatus("loading the saved run " + run + ": " + loaded + " / " + ids.Count, isJob);
             yield return null;
+            if (!Alive(gen, isJob)) yield break;
         }
-        Status = "done: saved run " + run + " (" + loaded + " / " + ids.Count + ")";
-        if (logServerMessages) Debug.Log("[Generation] " + Status);
-        EndEntry(loaded > 0 ? "Done" : "Failed", loaded > 0 ? null : "nothing loaded from " + run);
-        if (Finished != null) Finished("saved run");
-        running = null;
+        string done = "done: saved run " + run + " (" + loaded + " / " + ids.Count + ")";
+        SetStatus(done, isJob);
+        if (logServerMessages) Debug.Log("[Generation] " + done);
+        if (isJob)
+        {
+            EndEntry(loaded > 0 ? "Done" : "Failed", loaded > 0 ? null : "nothing loaded from " + run);
+            if (Finished != null) Finished("saved run");
+            running = null;
+        }
+        else
+        {
+            EndView(s, loaded > 0 ? "Done" : "Failed", loaded > 0 ? null : "nothing loaded from " + run);
+            viewLoading = null;
+        }
     }
 
     /// <summary>Block id -> newest saved .glb / .fbx in the folder (files are named &lt;message id&gt;_&lt;block&gt;.glb).</summary>
@@ -945,12 +1126,12 @@ public class GenerationClient : MonoBehaviour
     }
 
     // <run folder>/<message id>_scene.json: what a finished prompt made (Editor, objects saved in the project)
-    void WriteSceneRecord(QueuedPrompt q)
+    void WriteSceneRecord(QueuedPrompt q, SceneState sc)
     {
 #if UNITY_EDITOR
         if (!saveInProject || string.IsNullOrEmpty(currentRun) || string.IsNullOrEmpty(q.messageId)) return;
         var objs = new Dictionary<string, object>();
-        foreach (var o in objects)
+        foreach (var o in sc.objects)
             if (o.status == "loaded" && !string.IsNullOrEmpty(o.assetPath))
                 objs[o.id] = new Dictionary<string, object> { { "file", Path.GetFileName(o.assetPath) }, { "label", o.label ?? "" }, { "height_m", o.heightM } };
         if (objs.Count == 0) return;
@@ -961,15 +1142,15 @@ public class GenerationClient : MonoBehaviour
             var d = new Dictionary<string, object>
             {
                 { "prompt", q.prompt }, { "message_id", q.messageId }, { "mode", q.mode.ToString() }, { "engine", q.engine ?? "" },
-                { "title", Title ?? "" }, { "server", q.serverUrl ?? "" }, { "saved_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") },
-                { "floor", FloorColor.HasValue ? "#" + ColorUtility.ToHtmlStringRGB(FloorColor.Value) : "" },
-                { "wall", WallColor.HasValue ? "#" + ColorUtility.ToHtmlStringRGB(WallColor.Value) : "" },
+                { "title", sc.title ?? "" }, { "server", q.serverUrl ?? "" }, { "saved_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") },
+                { "floor", sc.floor.HasValue ? "#" + ColorUtility.ToHtmlStringRGB(sc.floor.Value) : "" },
+                { "wall", sc.wall.HasValue ? "#" + ColorUtility.ToHtmlStringRGB(sc.wall.Value) : "" },
                 { "objects", objs },
             };
             File.WriteAllText(Path.Combine(ProjectRoot(), folder, name), PopJson.Serialize(d));
             AssetDatabase.ImportAsset(folder + "/" + name);
             q.saved = new SavedScene { prompt = q.prompt, engine = q.engine, messageId = q.messageId, folder = folder,
-                                       title = Title ?? "", when = WhenOf(q.messageId),
+                                       title = sc.title ?? "", when = WhenOf(q.messageId),
                                        floor = (string)d["floor"], wall = (string)d["wall"] };
             if (logServerMessages) Debug.Log("[Generation] scene saved: " + folder + "/" + name);
         }
@@ -1060,17 +1241,18 @@ public class GenerationClient : MonoBehaviour
     {
         if (current != null) StopCurrent("Stopped", "cleared");   // its server job is cancelled too
         CancelRunning();
+        CancelViewLoad();
         queue.RemoveAll(q => q.state == "Waiting");   // not sent yet
-        ClearTemplates();
+        DestroyScene(view);
+        view = new SceneState();
+        work = view;
+        followLive = true;
         if (spawner != null)
         {
             spawner.SetScenePlaceholders(false);
             spawner.ClearRegistration();
         }
-        objects.Clear();
         waitingTypes.Clear();
-        CurrentPrompt = null;
-        Title = null;
         Status = "idle";
         if (FloorColor.HasValue || WallColor.HasValue)
         {
@@ -1080,20 +1262,11 @@ public class GenerationClient : MonoBehaviour
         }
     }
 
-    // the generated objects of the shown scene go (the blocks show placeholders again)
-    void ClearTemplates()
-    {
-        if (spawner != null) spawner.ClearGeneratedPrefabs();
-        foreach (var g in templates.Values) DestroyTemplate(g);
-        templates.Clear();
-        templatePrompt.Clear();
-    }
-
     // ------------------------------------------------------------ jobs
 
     void StartFollowUp()
     {
-        if (string.IsNullOrEmpty(CurrentPrompt) || waitingTypes.Count == 0) return;
+        if (string.IsNullOrEmpty(work.prompt) || waitingTypes.Count == 0 || work != view) return;
         var ids = new List<string>(waitingTypes);
         waitingTypes.Clear();
         StartJob(ids, true);
@@ -1126,12 +1299,12 @@ public class GenerationClient : MonoBehaviour
     {
         if (ids.Count == 0) { Status = "nothing to generate (no blocks on the board)"; return; }
         CancelRunning();
-        if (string.IsNullOrEmpty(CurrentMessageId)) CurrentMessageId = NewMessageId();
+        if (string.IsNullOrEmpty(work.messageId)) work.messageId = NewMessageId();
         // follow-ups (block types placed later, same style) keep the prompt's id with a number
-        currentRequestId = followUp ? CurrentMessageId + "-" + (++followUps) : CurrentMessageId;
-        if (!followUp) objects.Clear();
-        objects.RemoveAll(o => ids.Contains(o.id));
-        foreach (var id in ids) objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending", messageId = currentRequestId });
+        currentRequestId = followUp ? work.messageId + "-" + (++followUps) : work.messageId;
+        if (!followUp) work.objects.Clear();
+        work.objects.RemoveAll(o => ids.Contains(o.id));
+        foreach (var id in ids) work.objects.Add(new ObjectInfo { id = id, role = RoleOf(id), status = "pending", messageId = currentRequestId });
         running = StartCoroutine(RunJob(BuildRequest(ids, followUp), generation));
     }
 
@@ -1159,7 +1332,7 @@ public class GenerationClient : MonoBehaviour
         foreach (var id in ids) types.Add(new Dictionary<string, object> { { "id", id }, { "role", RoleOf(id) } });
         var body = new Dictionary<string, object>
         {
-            { "prompt", CurrentPrompt }, { "mode", activeMode.ToString() },
+            { "prompt", work.prompt }, { "mode", activeMode.ToString() },
             { "rows", receiver != null && receiver.Rows > 0 ? receiver.Rows : 6 },
             { "cols", receiver != null && receiver.Cols > 0 ? receiver.Cols : 4 },
             { "cell_size", CellSize }, { "max_height", maxHeight },
@@ -1172,7 +1345,7 @@ public class GenerationClient : MonoBehaviour
 
     IEnumerator RunJob(string requestJson, int gen)
     {
-        string prompt = CurrentPrompt;
+        string prompt = work.prompt;
         Status = "sending request";
         if (logServerMessages)
             Debug.Log("[Generation] sending message " + currentRequestId + " to " + JobBaseUrl + "/jobs (mode " + activeMode + "): " + prompt);
@@ -1256,7 +1429,7 @@ public class GenerationClient : MonoBehaviour
                 string st = PopJson.Str(job, "status");
                 if (st == "done" || st == "error")
                 {
-                    Status = st == "done" ? "done: " + (Title ?? prompt) : "failed: " + PopJson.Str(job, "error", "");
+                    Status = st == "done" ? "done: " + (work.title ?? prompt) : "failed: " + PopJson.Str(job, "error", "");
                     EndEntry(st == "done" ? "Done" : "Failed", st == "done" ? null : PopJson.Str(job, "error", "job failed"));
                     if (st == "error" && Failed != null) Failed(PopJson.Str(job, "error", "job failed"));
                     if (Finished != null) Finished(jobId);
@@ -1273,7 +1446,7 @@ public class GenerationClient : MonoBehaviour
     ObjectInfo UpdateInfo(object o)
     {
         string id = PopJson.Str(o, "id");
-        ObjectInfo info = objects.Find(x => x.id == id);
+        ObjectInfo info = work.objects.Find(x => x.id == id);
         if (info == null) return null;
         if (info.status != "loaded" && info.status != "failed") info.status = PopJson.Str(o, "status", info.status);
         info.stage = PopJson.Str(o, "stage");
@@ -1304,22 +1477,25 @@ public class GenerationClient : MonoBehaviour
     void ApplyScene(object job)
     {
         string title = PopJson.Str(job, "title");
-        if (!string.IsNullOrEmpty(title)) Title = title;
+        if (!string.IsNullOrEmpty(title)) work.title = title;
         var env = PopJson.Obj(job, "env");
         if (env == null) return;
-        Color? floor = FloorColor, wall = WallColor;
+        Color? floor = work.floor, wall = work.wall;
         if (PopJson.Has(env, "floor")) floor = GenShapeBuilder.ParseColor(PopJson.Str(env, "floor"));
         if (PopJson.Has(env, "wall")) wall = GenShapeBuilder.ParseColor(PopJson.Str(env, "wall"));
-        if (SameColor(floor, FloorColor) && SameColor(wall, WallColor)) return;
+        if (SameColor(floor, work.floor) && SameColor(wall, work.wall)) return;
         if (logServerMessages)
-            Debug.Log("[Generation] floor / wall colours: " + PopJson.Str(env, "floor", "-") + " / " + PopJson.Str(env, "wall", "-"));
-        SetSceneColors(floor, wall);
+            Debug.Log("[Generation] floor / wall colours: " + PopJson.Str(env, "floor", "-") + " / " + PopJson.Str(env, "wall", "-") +
+                      (work == view ? "" : " (out of sight)"));
+        work.floor = floor;
+        work.wall = wall;
+        if (work == view) SetSceneColors(floor, wall);
     }
 
     void NoteEngine(string engine)
     {
-        if (string.IsNullOrEmpty(engine) || engine == CurrentEngine) return;
-        CurrentEngine = engine;
+        if (string.IsNullOrEmpty(engine) || engine == work.engine) return;
+        work.engine = engine;
         if (current != null) current.engine = engine;
         if ((activeMode == Mode.layout || activeMode == Mode.photoreal) && !string.IsNullOrEmpty(activeBaseUrl))
             engineOfServer[activeBaseUrl] = engine;
@@ -1464,12 +1640,12 @@ public class GenerationClient : MonoBehaviour
             WriteSavedInfo(assetPath, info, prompt, PopJson.Str(o, "prompt", ""), (float)PopJson.Num(o, "height_m", 0));
         info.assetPath = assetPath;
         info.heightM = (float)PopJson.Num(o, "height_m", 0);
-        InstallTemplate(info, template, prompt, kind, sourceFile, assetPath, activeMode.ToString());
+        InstallTemplate(info, template, prompt, kind, sourceFile, assetPath, activeMode.ToString(), work);
     }
 
-    // the object becomes its block type's template: look, tag, spawner, events
+    // the object becomes its block type's template in scene sc: look, tag; on the board (spawner, events) when sc is shown
     void InstallTemplate(ObjectInfo info, GameObject template, string prompt, string kind, string sourceFile,
-                         string assetPath, string modeName)
+                         string assetPath, string modeName, SceneState sc)
     {
         if (kind != "shape")   // TRELLIS meshes: metallic 0, brighter colour, neon glow (see GeneratedLook.cs)
         {
@@ -1489,13 +1665,14 @@ public class GenerationClient : MonoBehaviour
         tag.assetPath = assetPath;
 
         GameObject old;
-        templates.TryGetValue(info.id, out old);
-        templates[info.id] = template;
-        templatePrompt[info.id] = prompt;
+        sc.templates.TryGetValue(info.id, out old);
+        sc.templates[info.id] = template;
+        sc.templatePrompt[info.id] = prompt;
         info.status = "loaded";
-        if (spawner != null) spawner.SetGeneratedPrefab(info.id, template);   // respawns that type's cells
-        if (old != null && old != template) DestroyTemplate(old);             // after its copies are gone
-        if (ObjectReady != null) ObjectReady(info.id, template);
+        bool shown = sc == view;
+        if (shown && spawner != null) spawner.SetGeneratedPrefab(info.id, template);   // respawns that type's cells
+        if (old != null && old != template) DestroyTemplate(old);                      // after its copies are gone
+        if (shown && ObjectReady != null) ObjectReady(info.id, template);
     }
 
     void DestroyTemplate(GameObject g)
@@ -1601,7 +1778,7 @@ public class GenerationClient : MonoBehaviour
     {
         if (gen != generation) return;
         Status = "failed: " + message;
-        foreach (var o in objects)
+        foreach (var o in work.objects)
             if (o.status == "pending" || o.status == "running") { o.status = "failed"; o.error = message; }
         Debug.LogWarning("[Generation] " + message);
         running = null;

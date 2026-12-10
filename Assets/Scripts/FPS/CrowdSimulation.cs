@@ -945,7 +945,7 @@ public class CrowdSimulation : MonoBehaviour
     // the note after P, for a few seconds at the top of the screen
     void OnGUI()
     {
-        if (toast == null || Time.unscaledTime > toastUntil) return;
+        if (toast == null || Time.unscaledTime > toastUntil || ScreenUi.Hidden) return;
         if (toastStyle == null)
         {
             toastStyle = new GUIStyle(GUI.skin.box) { fontSize = 15, richText = true, alignment = TextAnchor.MiddleCenter };

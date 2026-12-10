@@ -760,7 +760,7 @@ public class BoardSceneDirector : MonoBehaviour
 
     void OnGUI()
     {
-        if (!showPanel) return;
+        if (!showPanel || ScreenUi.Hidden) return;   // ScreenUi.Hidden: U (all on-screen UI off)
         uiScale = Mathf.Clamp(Screen.height / 820f, 1f, 2.5f);
         GUI.matrix = Matrix4x4.Scale(new Vector3(uiScale, uiScale, 1f));
         float h = Screen.height / uiScale;

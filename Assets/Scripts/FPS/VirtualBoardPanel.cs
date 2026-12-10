@@ -146,7 +146,7 @@ public class VirtualBoardPanel : MonoBehaviour
 
     void OnGUI()
     {
-        if (!show || receiver == null) return;
+        if (!show || receiver == null || ScreenUi.Hidden) return;   // ScreenUi.Hidden: U (all UI off)
         float s = Mathf.Max(1f, Screen.height / 1080f);
         MakeStyles(s);
         int rows = receiver.Rows > 0 ? receiver.Rows : 6, cols = receiver.Cols > 0 ? receiver.Cols : 4;

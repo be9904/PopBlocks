@@ -30,7 +30,8 @@
 // Objects arrive as .glb (with genserver --no-fbx; glTFast imports them, saved in Assets/Generated/Runs/<prompt + layout>/)
 // or as .fbx when the server converts them (Editor only).
 //
-// While the bar is open IsTyping is true; the player, the L / F1 keys and other shortcuts ignore the keyboard.
+// U hides / shows all on-screen UI (ScreenUi.Hidden: this bar, the queue, the panels). Enter for a prompt shows it again.
+// While the bar is open IsTyping is true; the player, the L / F1 / U keys and other shortcuts ignore the keyboard.
 // The Console shows each step: GenerationClient prints what is sent and what the server answers
 // ([Generation] server: genserver got the prompt ...), this bar adds [Prompt] object ready / job finished.
 // To check the link without an API key, start the server with --mock.
@@ -170,8 +171,10 @@ public class PromptBar : MonoBehaviour
 #if ENABLE_INPUT_SYSTEM
         Keyboard k = Keyboard.current;
         if (k != null && (k.enterKey.wasPressedThisFrame || k.numpadEnterKey.wasPressedThisFrame)) Open();
+        else if (k != null && k.uKey.wasPressedThisFrame) ScreenUi.ToggleHidden();   // U: all on-screen UI off / on
 #else
         if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter)) Open();
+        else if (Input.GetKeyDown(KeyCode.U)) ScreenUi.ToggleHidden();
 #endif
     }
 
@@ -180,6 +183,7 @@ public class PromptBar : MonoBehaviour
     public void Open()
     {
         if (open) return;
+        ScreenUi.SetHidden(false);   // typing a prompt into a hidden bar would be blind
         open = true;
         IsTyping = true;
         focusPending = true;
@@ -247,6 +251,7 @@ public class PromptBar : MonoBehaviour
 
     void OnGUI()
     {
+        if (ScreenUi.Hidden) return;   // U
         SetupStyles();
         float w = Mathf.Min(900f, Screen.width - 40f);
         float x = (Screen.width - w) * 0.5f;
@@ -417,6 +422,10 @@ public class PromptBar : MonoBehaviour
         sb.Append("<color=").Append(PromptQueuePanel.StateColor(state)).Append(">").Append(state).Append("</color> ");
         sb.Append(ready).Append(" / ").Append(total).Append(" ready");
         if (failed > 0) sb.Append("   <color=#FF7A7A>").Append(failed).Append(" failed (retry in the queue)</color>");
+        var bg = client.BackgroundEntry;   // a prompt generating while the board shows another scene
+        if (bg != null)
+            sb.Append("   <color=#E6C55A>out of sight: \"").Append(Shorten(bg.prompt, 40)).Append("\" ")
+              .Append(bg.ready).Append(" / ").Append(bg.total).Append("</color>");
         sb.Append("\n");
         return sb.ToString();
     }

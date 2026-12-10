@@ -149,7 +149,7 @@ public class BoardStatusHud : MonoBehaviour
 
     void OnGUI()
     {
-        if (!show || !DebugMode.On) return;   // only in debug mode (L); F1 hides it there too
+        if (!show || !DebugMode.On || ScreenUi.Hidden) return;   // only in debug mode (L); F1 hides it there too; U all UI
         if (style == null)
         {
             style = new GUIStyle(GUI.skin.box);
@@ -179,7 +179,7 @@ public class BoardStatusHud : MonoBehaviour
         }
         foreach (string l in lines) sb.Append('\n').Append(l);
         if (showControls) AppendControls();
-        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off   I: stronger lights on/off   T: virtual board   P: visitors on/off");
+        sb.Append("\nEnter: prompt   F1: hide this panel   L: debug mode (panels, floor grid, server address)   O: SSAO on/off   I: stronger lights on/off   T: virtual board   P: visitors on/off   U: all UI on/off");
 
         var content = new GUIContent(sb.ToString());
         const float width = 420f;

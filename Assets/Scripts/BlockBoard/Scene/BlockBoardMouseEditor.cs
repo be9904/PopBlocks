@@ -244,6 +244,7 @@ public class BlockBoardMouseEditor : MonoBehaviour
 
     void OnGUI()
     {
+        if (ScreenUi.Hidden) return;   // U: all on-screen UI off
         float s = director != null ? director.UiScale : Mathf.Clamp(Screen.height / 820f, 1f, 2.5f);
         GUI.matrix = Matrix4x4.Scale(new Vector3(s, s, 1f));
         float w = Screen.width / s, h = Screen.height / s;

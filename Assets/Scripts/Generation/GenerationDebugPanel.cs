@@ -31,7 +31,7 @@ public class GenerationDebugPanel : MonoBehaviour
 
     void OnGUI()
     {
-        if (!show || client == null) return;
+        if (!show || client == null || ScreenUi.Hidden) return;   // ScreenUi.Hidden: U (all on-screen UI off)
         GUILayout.BeginArea(new Rect(10, 10, 380, Screen.height - 20), GUI.skin.box);
         GUILayout.Label("<b>AI generation</b>  (" + client.serverUrl + ")", Rich());
         GUILayout.BeginHorizontal();

@@ -6,7 +6,9 @@
 //    generating prompts, then the latest finished ones in the rows left.
 //      Waiting     gray; x cancels it (it was never sent)
 //      Generating  yellow, with ready / total objects; x cancels it (the server stops its job too)
-//      Done        green; click it to show that scene again (when nothing is generating)
+//      Background  generating out of sight (the board shows a saved scene or another prompt); click it to watch it live
+//      Done        green; click it to show that scene (also while another prompt generates: that one goes on out of
+//                  sight). Prompts finished out of sight show at once (kept in memory), older ones load from the project
 //      Failed      red (point at it to see why)
 //      Cancelled   orange
 //      Stopped     cleared with Clear objects before it ended
@@ -16,8 +18,9 @@
 //    With two servers (TRELLIS and TRELLIS.2), change the server address in the prompt bar (debug mode, L) between
 //    prompts: each prompt keeps the address it was queued with.
 //  - Saved scenes (button): the scenes saved in the project (Assets/Generated/Runs), listed by prompt text with the
-//    engine and the time, newest first. Click one to show it again (no server; not a queue entry; only when nothing
-//    is generating).
+//    engine and the time, newest first. Click one to show it (no server; not a queue entry). A prompt that is
+//    generating goes on out of sight, and so do the prompts after it until the queue is empty.
+//  The row of the scene on the board is highlighted.
 // The mouse must be free to click (Esc). PromptBar adds this component by itself (autoAddQueuePanel).
 
 using System.Collections.Generic;
@@ -42,8 +45,8 @@ public class PromptQueuePanel : MonoBehaviour
     bool savedOpen;
     string flash;           // why the last click did nothing (queue full, busy), shown for a few seconds
     float flashUntil;
-    GUIStyle box, title, small, rowText, rowButton, rowBox, rowClick, button, right;
-    Texture2D boxBg, rowBg, rowHoverBg;
+    GUIStyle box, title, small, rowText, rowButton, rowBox, rowShown, rowClick, button, right;
+    Texture2D boxBg, rowBg, rowHoverBg, rowShownBg;
     Font font;
     float styleScale;
 
@@ -69,6 +72,7 @@ public class PromptQueuePanel : MonoBehaviour
         {
             case "Generating":
             case "Loading": return "#FFD24D";
+            case "Background": return "#E6C55A";
             case "Done": return "#7CE38B";
             case "Failed": return "#FF7A7A";
             case "Waiting": return "#C8C8C8";
@@ -93,7 +97,7 @@ public class PromptQueuePanel : MonoBehaviour
 
     void OnGUI()
     {
-        if (!show || client == null)
+        if (!show || client == null || ScreenUi.Hidden)   // ScreenUi.Hidden: U
         {
             ReservedWidth = 0f;
             ScreenUi.Clear(this);
@@ -128,7 +132,8 @@ public class PromptQueuePanel : MonoBehaviour
 
         string hint = shown.Count == 0 ? "Prompts wait here and run one after the other"
                     : client.QueueFull ? "<color=#FF7A7A>Full: new prompts are not sent. Wait, or x to cancel one</color>"
-                    : "Click a Done prompt to show it again";
+                    : client.BackgroundEntry != null ? "Generating out of sight: click Background to watch it"
+                    : "Click a Done prompt to show it";
         if (shown.Count == 0)
         {
             GUI.Label(new Rect(x, y, iw, row), "Empty. Enter: type a prompt", small);
@@ -180,18 +185,21 @@ public class PromptQueuePanel : MonoBehaviour
     {
         hint = null;
         bool hover = r.Contains(Event.current.mousePosition);
-        bool canShow = q.state == "Done" && q.saved != null;
+        bool canShow = client.CanShow(q);
+        bool background = client.BackgroundEntry == q;
+        bool onBoard = client.ShownEntry == q;
         float stateW = 84f * s, engineW = 80f * s, rightW = 44f * s;
         bool incomplete = (q.state == "Done" || q.state == "Failed") && q.scene == null && q.total > 0 && q.ready < q.total;
         float promptRight = incomplete ? 54f * s : 0f;   // room for the retry button
 
-        GUI.Box(r, GUIContent.none, rowBox);
-        // IMGUI gives a click to the first control drawn under the mouse: the row's click area leaves the retry
-        // button out
-        if (canShow && GUI.Button(new Rect(r.x, r.y, r.width - promptRight - (incomplete ? rightW : 0f), r.height),
-                                  GUIContent.none, rowClick) && client.LoadSavedScene(q.saved) == null)
-            Flash(client.LastRefusal);
-        string state = q.state == "Generating" && q.scene != null ? "Loading" : q.state;
+        GUI.Box(r, GUIContent.none, onBoard ? rowShown : rowBox);
+        // IMGUI gives a click to the first control drawn under the mouse: the row's click area leaves the retry and
+        // x buttons out
+        bool hasX = q.state == "Waiting" || q.state == "Generating";
+        float clickW = r.width - promptRight - (incomplete || hasX ? rightW : 0f);
+        if (canShow && GUI.Button(new Rect(r.x, r.y, clickW, r.height), GUIContent.none, rowClick) && !client.ShowEntry(q))
+            Flash("could not show it (not saved in the project)");
+        string state = background ? "Background" : q.state == "Generating" && q.scene != null ? "Loading" : q.state;
         GUI.Label(new Rect(r.x + 6f * s, r.y, stateW, r.height), "<color=" + StateColor(state) + ">" + state + "</color>", rowText);
         GUI.Label(new Rect(r.x + 6f * s + stateW, r.y, engineW, r.height), EngineTag(client.EngineOf(q)), rowText);
         float px = r.x + 6f * s + stateW + engineW;
@@ -236,7 +244,9 @@ public class PromptQueuePanel : MonoBehaviour
         if (hover)
         {
             if (q.state == "Failed") hint = "<color=#FF7A7A>" + Shorten(string.IsNullOrEmpty(q.error) ? "failed" : q.error, 90) + "</color>";
-            else if (canShow) hint = "Click: show this scene again" + (q.scene == null ? "" : " (saved " + q.scene.when + ")");
+            else if (background) hint = "Generating out of sight: click to watch it live (x: cancel)";
+            else if (canShow) hint = "Click: show this scene" + (client.CurrentEntry != null ? " (the generating prompt goes on out of sight)" : "");
+            else if (onBoard) hint = "On the board now";
             else if (q.state == "Generating") hint = "Generating; the next prompt starts when it is done (x: cancel)";
             else if (q.state == "Waiting") hint = "Waiting; it is sent when the prompt before it is done (x: cancel)";
         }
@@ -255,7 +265,8 @@ public class PromptQueuePanel : MonoBehaviour
         GUI.Box(panel, GUIContent.none, box);
 
         float x = panel.x + pad, y = panel.y + pad, iw = panel.width - 2f * pad;
-        GUI.Label(new Rect(x, y, iw - 90f * s, line), "Saved scenes  <color=#C8C8C8>(click: show again)</color>", title);
+        GUI.Label(new Rect(x, y, iw - 90f * s, line), "Saved scenes  <color=#C8C8C8>(click: show" +
+                  (client.CurrentEntry != null ? "; the generating prompt goes on" : "") + ")</color>", title);
         if (GUI.Button(new Rect(x + iw - 80f * s, y, 80f * s, line), "Refresh", button)) saved = client.SavedScenes(true);
         y += line + gap;
 
@@ -296,6 +307,7 @@ public class PromptQueuePanel : MonoBehaviour
         if (boxBg == null) boxBg = Solid(new Color(0.05f, 0.06f, 0.08f, 0.88f));
         if (rowBg == null) rowBg = Solid(new Color(1f, 1f, 1f, 0.05f));
         if (rowHoverBg == null) rowHoverBg = Solid(new Color(1f, 1f, 1f, 0.14f));
+        if (rowShownBg == null) rowShownBg = Solid(new Color(0.45f, 0.75f, 1f, 0.16f));
 
         box = new GUIStyle(GUI.skin.box);
         box.normal.background = boxBg;
@@ -323,6 +335,9 @@ public class PromptQueuePanel : MonoBehaviour
         rowBox.hover.background = rowBg;
         rowClick = new GUIStyle(rowButton);     // a queue row's click area: only the hover highlight
         rowClick.normal.background = null;
+        rowShown = new GUIStyle(rowBox);        // the row of the scene on the board
+        rowShown.normal.background = rowShownBg;
+        rowShown.hover.background = rowShownBg;
 
         button = new GUIStyle(GUI.skin.button) { fontSize = Mathf.RoundToInt(12 * s) };
 
