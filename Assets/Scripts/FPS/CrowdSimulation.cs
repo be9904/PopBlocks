@@ -4,8 +4,9 @@
 // seconds, and move on.
 //
 // NavMesh (built when Play starts, no AI Navigation package needed; UnityEngine.AI's runtime builder):
-//  - Walkable: the room floor (PopBlocksRoom > RoomShell: floor and walls; not the ceiling), shrunk by Agent Radius
-//    along the walls.
+//  - Walkable: the board grid only (C1..C4 x R1..R6 on the room floor; Limit To Grid), shrunk by Agent Radius along
+//    its edges, so visitors stay on the grid and never walk in the aisles around it. It follows the board origin
+//    (moved or turned board). Limit To Grid off: the whole room floor (PopBlocksRoom > RoomShell, not the ceiling).
 //  - Blocked: every object on the board (generated objects, placeholder cubes, lifted ones) gets a carving
 //    NavMeshObstacle the size of its box, so the free floor between and around the objects is what stays walkable.
 //    Objects that arrive, move or go change it by themselves (carving), without a rebuild.
@@ -73,6 +74,10 @@ public class CrowdSimulation : MonoBehaviour
     public bool castShadows = true;
 
     [Header("NavMesh")]
+    [Tooltip("Walkable only on the board grid (C1..C4 x R1..R6), not in the aisles around it")]
+    public bool limitToGrid = true;
+    [Tooltip("Extra floor around the grid that is walkable too (m; negative = smaller than the grid)")]
+    public float gridMargin = 0f;
     [Tooltip("Visitor radius: the NavMesh keeps this far from walls and objects (m)")]
     public float agentRadius = 0.25f;
     [Tooltip("Board objects block the floor (carving NavMeshObstacle on each)")]
@@ -118,7 +123,8 @@ public class CrowdSimulation : MonoBehaviour
     NavMeshBuildSettings settings;
     bool ownSettings;
     NavMeshQueryFilter filter;
-    Bounds builtBounds;
+    Bounds builtBounds;        // world box around the walkable area
+    string builtKey;           // what the NavMesh was built from (board place, size, room), to notice changes
     Transform crowdRoot;
     float floorY, nextObstacleScan, nextRoomCheck, nextOverlay;
     GameObject overlay;
@@ -202,6 +208,27 @@ public class CrowdSimulation : MonoBehaviour
         }
         bounds.Expand(new Vector3(1f, 2f, 1f));
         floorY = shell != null ? room.RoomBoundsWorld().min.y : spawner.BoardSpace.position.y;
+        // the box the NavMesh is built in: the whole room, or the board grid in the board's own frame
+        Vector3 at = Vector3.zero;
+        Quaternion turn = Quaternion.identity;
+        Bounds box = bounds;
+        builtBounds = shell != null ? room.RoomBoundsWorld() : bounds;
+        bool grid = limitToGrid && spawner != null;
+        if (grid)
+        {
+            Transform g = spawner.BoardSpace;
+            Vector3 sc = g.lossyScale;
+            float w = spawner.Cols * spawner.cellSize * Mathf.Abs(sc.x), d = spawner.Rows * spawner.cellSize * Mathf.Abs(sc.z);
+            at = g.position;
+            turn = g.rotation;
+            box = new Bounds(new Vector3(w * 0.5f, 1f, d * 0.5f),
+                             new Vector3(Mathf.Max(0.5f, w + 2f * gridMargin), 3f, Mathf.Max(0.5f, d + 2f * gridMargin)));
+            floorY = g.position.y;
+            builtBounds = new Bounds(at, Vector3.zero);
+            foreach (float x in new[] { box.min.x, box.max.x })
+                foreach (float z in new[] { box.min.z, box.max.z })
+                    builtBounds.Encapsulate(at + turn * new Vector3(x, 0f, z));
+        }
 
         if (!ownSettings)
         {
@@ -222,7 +249,7 @@ public class CrowdSimulation : MonoBehaviour
         settings.minRegionArea = 0.5f;
         filter = new NavMeshQueryFilter { agentTypeID = settings.agentTypeID, areaMask = NavMesh.AllAreas };
 
-        NavMeshData data = NavMeshBuilder.BuildNavMeshData(settings, sources, bounds, Vector3.zero, Quaternion.identity);
+        NavMeshData data = NavMeshBuilder.BuildNavMeshData(settings, sources, box, at, turn);
         if (data == null)
         {
             Debug.LogWarning("[Crowd] NavMesh build failed");
@@ -230,13 +257,40 @@ public class CrowdSimulation : MonoBehaviour
         }
         if (navInstance.valid) navInstance.Remove();
         navInstance = NavMesh.AddNavMeshData(data);
-        builtBounds = shell != null ? room.RoomBoundsWorld() : bounds;
+        builtKey = NavKey();
         NavMeshTriangulation tri = NavMesh.CalculateTriangulation();
-        Debug.Log("[Crowd] NavMesh of the free floor: " + WalkableArea(tri).ToString("0.0") + " m2 from " + sources.Count +
-                  " collider(s), " + (shell != null ? "room floor and walls" : "colliders around the board") +
-                  ", agent radius " + settings.agentRadius.ToString("0.##") + " m; board objects carve it");
+        Debug.Log("[Crowd] NavMesh of the free floor: " + WalkableArea(tri).ToString("0.0") + " m2, " +
+                  (grid ? "board grid only (" + spawner.Cols + " x " + spawner.Rows + " cells" +
+                          (gridMargin != 0f ? ", margin " + gridMargin.ToString("0.##") + " m" : "") + ")"
+                        : shell != null ? "whole room floor" : "colliders around the board") +
+                  ", " + sources.Count + " collider(s), agent radius " + settings.agentRadius.ToString("0.##") +
+                  " m; board objects carve it");
         foreach (var v in visitors) KeepOnNavMesh(v);
         return true;
+    }
+
+    // the inputs of the NavMesh: when one changes (board moved, room rebuilt, Limit To Grid), it is built again
+    string NavKey()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(limitToGrid ? "grid " : "room ").Append(gridMargin.ToString("0.###")).Append(' ');
+        if (spawner != null)
+        {
+            Transform g = spawner.BoardSpace;
+            sb.Append(K(g.position)).Append(K(g.rotation * Vector3.forward)).Append(K(g.lossyScale))
+              .Append(spawner.Rows).Append('x').Append(spawner.Cols).Append('x').Append(spawner.cellSize.ToString("0.###"));
+        }
+        if (room != null)
+        {
+            Bounds b = room.RoomBoundsWorld();
+            sb.Append(K(b.center)).Append(K(b.size));
+        }
+        return sb.ToString();
+    }
+
+    static string K(Vector3 v)
+    {
+        return v.x.ToString("0.###") + "," + v.y.ToString("0.###") + "," + v.z.ToString("0.###") + ";";
     }
 
     static float WalkableArea(NavMeshTriangulation tri)
@@ -442,12 +496,10 @@ public class CrowdSimulation : MonoBehaviour
             nextObstacleScan = Time.unscaledTime + 0.25f;
             ScanObstacles();
         }
-        if (room != null && Time.unscaledTime >= nextRoomCheck)   // Rebuild Room during Play: build the NavMesh again
+        if (Time.unscaledTime >= nextRoomCheck)   // board moved, room rebuilt, a setting changed: build it again
         {
             nextRoomCheck = Time.unscaledTime + 2f;
-            Bounds b = room.RoomBoundsWorld();
-            if ((b.center - builtBounds.center).sqrMagnitude > 1e-4f || (b.size - builtBounds.size).sqrMagnitude > 1e-4f)
-                BuildNavMesh();
+            if (NavKey() != builtKey) BuildNavMesh();
         }
         UpdateOverlay();
         if (!show) return;

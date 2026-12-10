@@ -96,6 +96,12 @@ public class GenerationClient : MonoBehaviour
              "\"127.0.0.1:64123\" works too. Can be changed during Play (used from the next prompt). " +
              "Right-click this component > Check server (/health) to test it.")]
     public string serverUrl = "http://127.0.0.1:64123";
+    [Tooltip("The TRELLIS button in the prompt bar sets Server Url to this: the genserver running TRELLIS (v1), " +
+             "e.g. ssh -L 64123:<container IP>:8765")]
+    public string trellisServerUrl = "http://127.0.0.1:64123";
+    [Tooltip("The TRELLIS.2 button in the prompt bar sets Server Url to this: the genserver running TRELLIS.2, " +
+             "e.g. ssh -L 64122:<container IP>:8766")]
+    public string trellis2ServerUrl = "http://127.0.0.1:64122";
     [Tooltip("layout = FLUX photo of the space drawn from the board layout (blocks as coloured boxes), each block type's " +
              "object cut out of it and made 3D with TRELLIS (GPU server). photoreal = FLUX + TRELLIS from text only. " +
              "claude = Claude API shape programs. mock = the objects saved in Mock Run Folder (no server; empty folder = the " +
@@ -221,6 +227,50 @@ public class GenerationClient : MonoBehaviour
     QueuedPrompt current, lastEnded;
     readonly Dictionary<string, string> engineOfServer = new Dictionary<string, string>();   // url -> /health engine
     readonly HashSet<string> probing = new HashSet<string>();
+    readonly HashSet<string> reachable = new HashSet<string>(), unreachable = new HashSet<string>();   // last /health
+
+    /// <summary>0: Server Url is the TRELLIS server, 1: the TRELLIS.2 server, -1: another address.</summary>
+    public int ServerChoice
+    {
+        get
+        {
+            string u = NormalizeUrl(serverUrl);
+            return u == NormalizeUrl(trellisServerUrl) ? 0 : u == NormalizeUrl(trellis2ServerUrl) ? 1 : -1;
+        }
+    }
+
+    /// <summary>The TRELLIS (0) or TRELLIS.2 (1) server for the next prompts; asks it which engine it runs.
+    /// Prompts already queued keep their server.</summary>
+    public void ChooseServer(int choice)
+    {
+        string url = NormalizeUrl(choice == 1 ? trellis2ServerUrl : trellisServerUrl);
+        if (string.IsNullOrEmpty(url)) return;
+        serverUrl = url;
+        CheckServerEngine(url, true);
+        Debug.Log("[Generation] next prompts go to " + (choice == 1 ? "TRELLIS.2" : "TRELLIS") + " at " + url);
+    }
+
+    /// <summary>What the last /health of this server said: "checking", "unreachable", "ready" (with engine, e.g.
+    /// TRELLIS.2; "" from an older genserver that does not say) or "" (not checked yet).</summary>
+    public string ServerState(string url, out string engine)
+    {
+        url = NormalizeUrl(url);
+        if (!engineOfServer.TryGetValue(url, out engine)) engine = "";
+        if (probing.Contains(url)) return "checking";
+        if (unreachable.Contains(url)) return "unreachable";
+        return reachable.Contains(url) ? "ready" : "";
+    }
+
+    /// <summary>Asks a server for /health (engine name, reachable). again = false: only when not known or it was
+    /// unreachable last time.</summary>
+    public void CheckServerEngine(string url, bool again)
+    {
+        url = NormalizeUrl(url);
+        if (string.IsNullOrEmpty(url) || probing.Contains(url) || !Application.isPlaying) return;
+        if (!again && reachable.Contains(url)) return;
+        probing.Add(url);   // "checking" from now on
+        StartCoroutine(ProbeEngine(url));
+    }
     Mode activeMode;          // mode and server of the prompt that is running (set when it was queued)
     string activeBaseUrl;
     List<SavedScene> savedScenes;
@@ -482,6 +532,7 @@ public class GenerationClient : MonoBehaviour
     IEnumerator ProbeEngine(string baseUrl)
     {
         probing.Add(baseUrl);
+        bool ok = false;
         using (var req = UnityWebRequest.Get(baseUrl + "/health"))
         {
             req.timeout = 5;
@@ -492,6 +543,7 @@ public class GenerationClient : MonoBehaviour
                 yield return op;
                 if (req.result == UnityWebRequest.Result.Success)
                 {
+                    ok = true;
                     string engine = null;
                     try { engine = PopJson.Str(PopJson.Parse(req.downloadHandler.text), "engine", ""); }
                     catch (Exception) { engine = null; }
@@ -499,6 +551,8 @@ public class GenerationClient : MonoBehaviour
                 }
             }
         }
+        if (ok) { reachable.Add(baseUrl); unreachable.Remove(baseUrl); }
+        else { unreachable.Add(baseUrl); reachable.Remove(baseUrl); }
         probing.Remove(baseUrl);
     }
 

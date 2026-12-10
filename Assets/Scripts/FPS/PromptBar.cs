@@ -19,7 +19,10 @@
 //
 // If the scene has no GenerationClient, one is added with the pop-up roles of the final 8 blocks,
 // layout mode (FLUX photo of the space from the board layout + TRELLIS on the GPU server) and a 2.8 m height limit.
-// Where the prompt goes: Generation Client > Server Url in the Inspector (the one place to set it).
+// Where the prompt goes: the TRELLIS / TRELLIS.2 buttons in the open bar pick Generation Client > Trellis Server Url
+// or Trellis 2 Server Url (default 127.0.0.1:64123 and :64122, two SSH tunnel ports) for the next prompts, and show
+// whether that server answers and really runs that engine. Prompts already in the queue keep their server.
+// Generation Client > Server Url is the address in use (the one place for any other address).
 // With an SSH tunnel: http://127.0.0.1:<the tunnel's local port>, e.g. ssh -N -L 64123:<container IP>:8765 user@server.
 // The "server" field in the bar (shown in debug mode, L) edits the same value during Play (Play-mode changes are not
 // kept by Unity). The mode buttons offer layout and mock; other modes can be set in GenerationClient > Mode.
@@ -65,6 +68,7 @@ public class PromptBar : MonoBehaviour
     // Modes in the toolbar (the other modes still work from GenerationClient > Mode in the Inspector)
     static readonly GenerationClient.Mode[] Modes = { GenerationClient.Mode.layout, GenerationClient.Mode.mock };
     static readonly string[] ModeNames = { "layout", "mock" };
+    static readonly string[] EngineNames = { "TRELLIS", "TRELLIS.2" };
 
     bool open;
     bool focusPending;
@@ -185,6 +189,11 @@ public class PromptBar : MonoBehaviour
 #if ENABLE_INPUT_SYSTEM
         if (Keyboard.current != null) Keyboard.current.SetIMEEnabled(true);   // Korean and other IME input in the field
 #endif
+        if (client != null)   // is each server there, and which engine does it run (shown next to the buttons)
+        {
+            client.CheckServerEngine(client.trellisServerUrl, false);
+            client.CheckServerEngine(client.trellis2ServerUrl, false);
+        }
     }
 
     public void Close(bool submit)
@@ -313,6 +322,22 @@ public class PromptBar : MonoBehaviour
             focusPending = false;
         }
 
+        if (client != null)   // which 3D engine (server) the next prompts go to
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("3D model", small, GUILayout.Width(62f));
+            int choice = client.ServerChoice;
+            int picked3d = GUILayout.Toolbar(choice, EngineNames, GUILayout.Width(220f));
+            if (picked3d >= 0 && picked3d != choice)
+            {
+                client.ChooseServer(picked3d);
+                focusPending = true;   // keep typing
+            }
+            GUILayout.Space(8f);
+            GUILayout.Label(ServerNote(), small);
+            GUILayout.EndHorizontal();
+        }
+
         GUILayout.BeginHorizontal();
         if (client != null)
         {
@@ -378,6 +403,22 @@ public class PromptBar : MonoBehaviour
         if (failed > 0) sb.Append("   <color=#FF7A7A>").Append(failed).Append(" failed (retry in the queue)</color>");
         sb.Append("\n");
         return sb.ToString();
+    }
+
+    // next to the TRELLIS / TRELLIS.2 buttons: is the chosen server there, and does it run that engine
+    string ServerNote()
+    {
+        int choice = client.ServerChoice;
+        string url = client.ServerBaseUrl;
+        if (choice < 0) return "other server: " + url + "  (debug mode, L: server field)";
+        string want = EngineNames[choice], engine;
+        string state = client.ServerState(url, out engine);
+        if (state == "checking" || state == "") return "<color=#C8C8C8>checking " + url + " ...</color>";
+        if (state == "unreachable")
+            return "<color=#FF7A7A>" + url + " does not answer: is its SSH tunnel open and genserver running?</color>";
+        if (engine.Length == 0) return "<color=#7CE38B>" + url + " answers</color> (older genserver: engine not shown)";
+        if (engine != want) return "<color=#FF7A7A>" + url + " runs " + engine + ", not " + want + "</color>";
+        return "<color=#7CE38B>" + url + ": " + engine + " ready</color>";
     }
 
     string FullLine()
